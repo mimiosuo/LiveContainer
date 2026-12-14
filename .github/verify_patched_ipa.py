@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Verify package identity, versions and required integration resources."""
+import plistlib
+import re
+import sys
+import zipfile
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify(path, kind):
+    with zipfile.ZipFile(path) as ipa:
+        require(ipa.testzip() is None, "corrupt ZIP member")
+        names = ipa.namelist()
+        require(len(names) == len(set(names)), "duplicate archive entries")
+        require(all(not name.startswith("/") and ".." not in name.split("/") for name in names), "unsafe archive paths")
+        roots = [n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+        require(len(roots) == 1, "expected exactly one top-level application")
+        root = roots[0].removesuffix("Info.plist")
+        main = plistlib.loads(ipa.read(roots[0]))
+
+        def executable(info, prefix):
+            name = info["CFBundleExecutable"]
+            require("/" not in name and name not in ("", ".", ".."), "invalid executable name")
+            require(ipa.getinfo(prefix + name).file_size > 0, "missing executable")
+
+        executable(main, root)
+        if kind == "input":
+            sidestore, ssroot = main, root
+        else:
+            require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
+            require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
+            require(main["CFBundleVersion"] == "3.8.16", "unexpected LiveContainer build")
+            ssroot = root + "Frameworks/SideStoreApp.framework/"
+            sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
+            executable(sidestore, ssroot)
+            for relative in (
+                "Frameworks/SideStoreApp.framework/LCAppInfo.plist",
+                "Frameworks/SideStoreSupport.framework/Info.plist",
+                "Intents.intentdefinition",
+                "ViewApp.intentdefinition",
+                "Metadata.appintents/extract.actionsdata",
+                "PlugIns/LiveWidgetExtension.appex/Info.plist",
+            ):
+                require(ipa.getinfo(root + relative).file_size > 0, f"missing {relative}")
+
+        require(sidestore["CFBundleIdentifier"] == "com.SideStore.SideStore", "unexpected SideStore bundle ID")
+        require(sidestore["CFBundleShortVersionString"] == "0.7.0", "unexpected SideStore version")
+        require(int(sidestore["CFBundleVersion"]) == 701, "unexpected SideStore build")
+        if kind == "input":
+            for relative in ("Intents.intentdefinition", "ViewApp.intentdefinition",
+                             "Metadata.appintents/extract.actionsdata",
+                             "PlugIns/AltWidgetExtension.appex/Info.plist"):
+                require(ipa.getinfo(ssroot + relative).file_size > 0, f"missing {relative}")
+        print(f"PASS: {kind} package identity, versions and required files")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] not in ("input", "combined"):
+        raise SystemExit("usage: verify_patched_ipa.py input|combined PATH")
+    verify(sys.argv[2], sys.argv[1])
