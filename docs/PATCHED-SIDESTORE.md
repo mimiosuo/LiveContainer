@@ -23,3 +23,7 @@ device acceptance. Actual macOS compilation and physical-device tests remain
 required. Do not treat delivery as installation. Preserve existing signing
 identity, backup data and confirm the on-device installation result before
 repeating a timed-out operation.
+
+## Build 3.8.17
+
+Pins SideStore 31db1ae741a787a0415c3dfef9340062c9a0e88a (0.7.0 / 0702) with the combined pairing-file import correction. Existing endpoint recovery and minimuxer pin retained. The combined build runs both regression harnesses and verifies both package identities and build numbers. No changes to app identity or signing requirements. Device acceptance remains pending.

@@ -37,12 +37,14 @@ jobs:
           set -euo pipefail
           test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = "$(git ls-tree HEAD Dependencies/PatchedSideStore | awk '{print $3}')"
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = "$(git -C Dependencies/PatchedSideStore ls-tree HEAD Dependencies/minimuxer | awk '{print $3}')"
-          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = a15a269f7198186868bd04ef6e17f548493f6783
+          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = 31db1ae741a787a0415c3dfef9340062c9a0e88a
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 6daf35f9f9052937c84cce4fef98402e9a3a59fc
           xcodebuild -version
 
       - name: Run production Swift regression harness
-        run: Dependencies/PatchedSideStore/Dependencies/minimuxer/scripts/test-remote-endpoint.sh
+        run: |
+          Dependencies/PatchedSideStore/Dependencies/minimuxer/scripts/test-remote-endpoint.sh
+          Dependencies/PatchedSideStore/scripts/test-pairing-import.sh
 
       - name: Install build tools
         run: brew install ldid xcbeautify
