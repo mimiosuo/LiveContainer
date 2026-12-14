@@ -4,3 +4,7 @@
 [submodule "litehook"]
 	path = litehook
 	url = https://github.com/LiveContainer/litehook
+[submodule "Dependencies/PatchedSideStore"]
+	path = Dependencies/PatchedSideStore
+	url = https://github.com/mimiosuo/SideStore.git
+	branch = develop

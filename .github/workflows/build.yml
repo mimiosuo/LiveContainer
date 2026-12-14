@@ -1,144 +1,80 @@
-name: Xcode - Build
+name: Patched LiveContainer and SideStore
 
-on: 
-  push:
-  pull_request:
+on:
   workflow_dispatch:
-    inputs: 
-      release__nightly:
-        description: Create a nightly release
-        type: boolean
-        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patched-livecontainer-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build using xcodebuild command
     runs-on: xcode-27
+    timeout-minutes: 90
     env:
       scheme: LiveContainer
       archive_path: archive
-    outputs:
-      scheme: ${{ steps.scheme.outputs.scheme }}
-      archive_path: ${{ env.archive_path }}
-      artifact: ${{ env.scheme }}.ipa
-      artifact2: ${{ env.scheme }}+SideStore.ipa
+
     steps:
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '27.2'
-      - name: Checkout
+      - name: Checkout pinned source and dependencies
         uses: actions/checkout@v6
         with:
           submodules: recursive
-      - name: Set Scheme
-        id: scheme
-        run: |
-          if [ $scheme = default ]
-          then
-            scheme_list=$(xcodebuild -list -json | tr -d "\n")
-            scheme=$(echo $scheme_list | ruby -e "require 'json'; puts JSON.parse(STDIN.gets)['project']['targets'][0]")
-            echo Using default scheme: $scheme
-          else
-            echo Using configured scheme: $scheme
-          fi
-          echo "scheme=$scheme" >> $GITHUB_OUTPUT
-      - name: Set filetype_parameter
-        id: filetype_parameter
-        run: |
-          filetype_parameter=`ls -A | grep -i \\.xcworkspace\$ && echo workspace || echo project`
-          echo "filetype_parameter=$filetype_parameter" >> $GITHUB_OUTPUT
-      - name: Set file_to_build
-        id: file_to_build
-        run: |
-          file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
-          file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
-          echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
-      - name: Archive
-        env:
-          scheme: ${{ steps.scheme.outputs.scheme }}
-          filetype_parameter: ${{ steps.filetype_parameter.outputs.filetype_parameter }}
-          file_to_build: ${{ steps.file_to_build.outputs.file_to_build }}
-        run: xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -"$filetype_parameter" "$file_to_build" -sdk iphoneos -arch arm64 -configuration Release | xcpretty && exit ${PIPESTATUS[0]}
-      - name: Tar Build Artifact
-        run: tar -cvf "$archive_path.xcarchive.tar" "$archive_path.xcarchive"
-      - name: Upload a Build Artifact
-        uses: actions/upload-artifact@v4
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
         with:
-          name: ${{ env.archive_path }}.xcarchive.tar
-          path: ${{ env.archive_path }}.xcarchive.tar
-      - name: Create IPA
+          xcode-version: '27.2'
+
+      - name: Confirm exact SideStore and minimuxer sources
+        shell: bash
         run: |
+          set -euo pipefail
+          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = "$(git ls-tree HEAD Dependencies/PatchedSideStore | awk '{print $3}')"
+          test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = "$(git -C Dependencies/PatchedSideStore ls-tree HEAD Dependencies/minimuxer | awk '{print $3}')"
+          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = a15a269f7198186868bd04ef6e17f548493f6783
+          test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 6daf35f9f9052937c84cce4fef98402e9a3a59fc
+          xcodebuild -version
+
+      - name: Run production Swift regression harness
+        run: Dependencies/PatchedSideStore/Dependencies/minimuxer/scripts/test-remote-endpoint.sh
+
+      - name: Install build tools
+        run: brew install ldid xcbeautify
+
+      - name: Compile patched SideStore
+        working-directory: Dependencies/PatchedSideStore
+        run: python3 scripts/ci/workflow.py build
+
+      - name: Verify the SideStore input
+        run: python3 .github/verify_patched_ipa.py input Dependencies/PatchedSideStore/SideStore.ipa
+
+      - name: Compile LiveContainer
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release | xcbeautify --renderer github-actions
+
+      - name: Package using upstream integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATCHED_SIDESTORE_IPA="$GITHUB_WORKSPACE/Dependencies/PatchedSideStore/SideStore.ipa"
           sh .github/build_github.sh
 
-      - name: Upload a Build Artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.scheme }}.ipa
-          path: ${{ env.scheme }}.ipa
-      
-      - name: Upload LiveContainer+SideStore
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.scheme }}+SideStore.ipa
-          path: ${{ env.scheme }}+SideStore.ipa
-
-  release__nightly:
-    name: Nightly Release
-    permissions:
-      contents: write
-    if: inputs.release__nightly || github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
-    needs: [build]
-    concurrency:
-      group: release__nightly
-      cancel-in-progress: true
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-      - name: Download a Build Artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.build.outputs.artifact }}
-      - name: Download a Build Artifact2
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.build.outputs.artifact2 }}
-      - name: Get Commit Info
-        id: commit_info
+      - name: Verify combined IPA
         run: |
-          COMMIT_SHA=$(git rev-parse HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          echo "COMMIT_SHA=$COMMIT_SHA" >> $GITHUB_ENV
-          echo "COMMIT_MSG=$COMMIT_MSG" >> $GITHUB_ENV
-      - name: Update AltStore source
-        id: update_source
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NIGHTLY_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-          commit_sha: ${{ env.COMMIT_SHA }}
-          commit_msg: ${{ env.COMMIT_MSG }}
-        run: |
-          python .github/update_json.py
-      - name: Nightly Release
-        uses: andelf/nightly-release@5834076edc55cc05975561c9722043f072ac5c26
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with: 
-          body: |
-            **Commit:** [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-            **Message:** ${{ github.event.head_commit.message }}
-            
-            This is a nightly release [created automatically with GitHub Actions workflow](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
-          files: |
-            ${{ needs.build.outputs.artifact }}
-            ${{ needs.build.outputs.artifact2 }}
-            .github/apps_nightly.json
-      - name: Update apps.json in Release 1.0
-        uses: softprops/action-gh-release@v3
+          python3 .github/verify_patched_ipa.py combined LiveContainer+SideStore.ipa
+          shasum -a 256 LiveContainer+SideStore.ipa
+
+      - name: Upload combined IPA
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: "1.0"
-          files: |
-            .github/apps_ss_lc.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: LiveContainer-patched-SideStore
+          path: LiveContainer+SideStore.ipa
+          if-no-files-found: error
