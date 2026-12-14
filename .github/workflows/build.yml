@@ -37,8 +37,8 @@ jobs:
           set -euo pipefail
           test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = "$(git ls-tree HEAD Dependencies/PatchedSideStore | awk '{print $3}')"
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = "$(git -C Dependencies/PatchedSideStore ls-tree HEAD Dependencies/minimuxer | awk '{print $3}')"
-          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = 31db1ae741a787a0415c3dfef9340062c9a0e88a
-          test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 6daf35f9f9052937c84cce4fef98402e9a3a59fc
+          test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = fa2965b4092c261279aac77cdca3018baa6c22a3
+          test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 923c10f7d51d18909480be76d3652775c305aa75
           xcodebuild -version
 
       - name: Run production Swift regression harness
@@ -47,7 +47,10 @@ jobs:
           Dependencies/PatchedSideStore/scripts/test-pairing-import.sh
 
       - name: Install build tools
-        run: brew install ldid xcbeautify
+        run: brew install ldid xcbeautify just
+
+      - name: Build and verify pinned native idevice
+        run: Dependencies/PatchedSideStore/Dependencies/minimuxer/scripts/build-patched-idevice.sh
 
       - name: Compile patched SideStore
         working-directory: Dependencies/PatchedSideStore

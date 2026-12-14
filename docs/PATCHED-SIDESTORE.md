@@ -27,3 +27,7 @@ repeating a timed-out operation.
 ## Build 3.8.17
 
 Pins SideStore 31db1ae741a787a0415c3dfef9340062c9a0e88a (0.7.0 / 0702) with the combined pairing-file import correction. Existing endpoint recovery and minimuxer pin retained. The combined build runs both regression harnesses and verifies both package identities and build numbers. No changes to app identity or signing requirements. Device acceptance remains pending.
+
+## Build 3.8.18
+
+Pins SideStore fa2965b4092c261279aac77cdca3018baa6c22a3 (0.7.0 / 0703), minimuxer 923c10f7d51d18909480be76d3652775c305aa75, and native idevice ae586b73ac79110224e7cbfb383b1fd05f6f7481. Builds native library from its exact source, runs native installation and existing Swift regressions, and verifies both package identities and build numbers. No entitlement or signing changes. Native/Apple integration and real device validation remain pending. A native timeout is not proof of installation failure.
