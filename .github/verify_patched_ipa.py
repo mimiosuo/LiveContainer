@@ -33,7 +33,7 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.18", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.19", "unexpected LiveContainer build")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
@@ -50,6 +50,10 @@ def verify(path, kind):
         require(sidestore["CFBundleIdentifier"] == "com.SideStore.SideStore", "unexpected SideStore bundle ID")
         require(sidestore["CFBundleShortVersionString"] == "0.7.0", "unexpected SideStore version")
         require(int(sidestore["CFBundleVersion"]) == 703, "unexpected SideStore build")
+        # SideSign links statically. Catch a build that packaged the old executable.
+        binary = ipa.read(ssroot + sidestore["CFBundleExecutable"])
+        for field in (b"X-Apple-Client-App-Name", b"X-Apple-I-Client-Bundle-Id"):
+            require(field in binary, f"missing SideSign request field {field.decode()}")
         if kind == "input":
             for relative in ("Intents.intentdefinition", "ViewApp.intentdefinition",
                              "Metadata.appintents/extract.actionsdata",
