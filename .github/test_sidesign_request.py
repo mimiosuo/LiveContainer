@@ -10,7 +10,8 @@ def fixture(source):
     # handling and dependencies are intentionally outside this offline test.
     method = source.index("func sendAuthenticationRequest(parameters ")
     start = source.index("let requestURL = Constants.URLs.grandSlamAuth", method)
-    end = source.index("if let allHeaders = request.allHTTPHeaderFields", start)
+    last = "headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }"
+    end = source.index(last, start) + len(last)
     builder = source[start:end]
     if "session." in builder or builder.count("URLRequest(") != 1:
         raise ValueError("review the SideSign request construction boundary")
