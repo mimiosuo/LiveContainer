@@ -394,7 +394,7 @@ index c533ea5..cc0a597 100644
      nonisolated func parse(content: String, preferred: PairingProtocol? = nil) throws -> any PairingFile {
          try PairingFileParser.parse(content: content, preferred: preferred)
 diff --git a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
-index 646b3c7..03e30f2 100644
+index 646b3c7..67da95d 100644
 --- a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
 +++ b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
 @@ -19,7 +19,7 @@ struct HealthCheckView: View {
@@ -415,7 +415,7 @@ index 646b3c7..03e30f2 100644
                          case .failure(let err):
                              Image(systemName: "exclamationmark.triangle.fill")
                                  .font(.system(size: 44))
-@@ -44,7 +46,15 @@ struct HealthCheckView: View {
+@@ -44,7 +46,17 @@ struct HealthCheckView: View {
                                  .font(.subheadline)
                                  .foregroundColor(.secondary)
                                  .multilineTextAlignment(.center)
@@ -423,15 +423,17 @@ index 646b3c7..03e30f2 100644
 +                                Text(hint).font(.footnote).multilineTextAlignment(.center)
 +                            }
                          }
-+                        Button(viewModel.isChecking ? "Checking…" : "Check Again") {
++                        SwiftUI.Button(action: {
 +                            Task { await viewModel.recheck() }
++                        }) {
++                            Text(viewModel.isChecking ? "Checking…" : "Check Again")
 +                        }
 +                        .buttonStyle(.bordered)
 +                        .disabled(viewModel.isChecking)
                      } else {
                          ProgressView("Performing Diagnostic Check...")
                      }
-@@ -56,15 +66,15 @@ struct HealthCheckView: View {
+@@ -56,15 +68,15 @@ struct HealthCheckView: View {
              // Section 2: Core Dependencies
              Section(header: Text("Core Requirements")) {
                  DependencyRow(
@@ -450,7 +452,7 @@ index 646b3c7..03e30f2 100644
                          isSatisfied: viewModel.vpnSatisfied
                      )
                      
-@@ -80,14 +90,14 @@ struct HealthCheckView: View {
+@@ -80,14 +92,14 @@ struct HealthCheckView: View {
                  }
                  
                  DependencyRow(
@@ -468,7 +470,7 @@ index 646b3c7..03e30f2 100644
                      isSatisfied: viewModel.pairingSatisfied
                  )
              }
-@@ -96,7 +106,7 @@ struct HealthCheckView: View {
+@@ -96,7 +108,7 @@ struct HealthCheckView: View {
              Section(header: Text("JIT Requirements")) {
                  DependencyRow(
                      title: "Developer Disk Image (DDI)",
