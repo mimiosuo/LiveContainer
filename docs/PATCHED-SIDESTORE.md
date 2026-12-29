@@ -115,3 +115,25 @@ refresh callbacks. Both archives must contain the updated SideStore code.
 On device, back up first and update in place. Check existing containers, Health
 Check with the VPN connected, a manual refresh and a Shortcut. Test virtual
 windows and lock-screen automation separately. Keep working sessions signed in.
+
+## Build 3.8.22
+
+This build keeps 3.8.21 and changes only the embedded Anisette server catalog.
+
+- Accept a nonempty array or an object containing a nonempty servers array.
+  Reject unreadable or incomplete lists before writing. Retain the saved list
+  after a timeout, gateway error or unusable response. A readable mirror can
+  supply a damaged primary file without overwriting the damaged file on read.
+- Merge by address in linear time, keep ordering and hidden preferences and
+  avoid writing identical refresh results. Reopening the list uses a recent
+  result for five minutes. Manual refresh can still request an immediate update.
+- A failed automatic fetch waits 15 minutes before a boot retry. A successful
+  daily fetch lasts 24 hours. Error reporting no longer sends an extra probe.
+- Offline imports stay local. Stale responses cannot overwrite a new import.
+  No server is added to the defaults and Apple login behavior stays unchanged.
+
+The workflow tests the catalog actor in isolation using a temporary directory,
+an isolated defaults suite and fake responses, including an import during a
+pending download. Confirm server selection, offline mode, hidden entries and
+refresh on device. These changes protect the list during outages. They do
+not repair remote servers or renew a rejected pairing.
