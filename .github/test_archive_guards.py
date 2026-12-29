@@ -32,6 +32,12 @@ def fixture():
     assert "try Keychain.shared.cachePublicCertificate" in manager
     assert manager.count("try Self.requireSigningKey(cert)") == 2
     assert manager.count("Self.canSign(cert, requestedSerial: serialNumber)") == 2
+    flow = (store / "SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift").read_text()
+    assert "matchesBundleSerial(mainBundleCertSerial, certificateSerial: $0.serialNumber)" in flow
+    assert "for: certificate.serialNumber, fallbackPassword: certificate.machineIdentifier" in flow
+    embedded = part(manager, "private func loadEmbeddedCertificate(", "private func readBinaryCertificate(")
+    assert embedded.index("guard Self.shouldReadEmbeddedCertificate(") < embedded.index("Data(contentsOf:")
+    assert "guard Self.canSign(cert, requestedSerial: serialNumber)" in embedded
     auth = (store / "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift").read_text()
     assert "code == -20970" in auth and "SideSign.AnisetteDataManager.shared.clearCache()" in auth
     cache = (source / "Anisette/AnisetteDataManager.swift").read_text()
@@ -72,11 +78,29 @@ struct AnisetteRequestHeaders: Equatable, Sendable {
     var userAgent: String? = nil
 }
 struct AnisetteData: Equatable, Sendable { let value: Int }
-struct ALTCertificate { let serialNumber: String; let privateKey: Data }
+struct ALTCertificate {
+    let serialNumber: String
+    let privateKey: Data
+    var machineIdentifier: String? = nil
+}
+struct PortalCertificate { let serialNumber: String; let machineIdentifier: String? }
+typealias CertificateManager = Regression
+func debugLog(_ message: String) {}
 
 @main struct Regression {
-""" + part(manager, "private static func canSign", "private static func requireSigningKey") + part(
+""" + part(manager, "static func matchesBundleSerial", "private static func requireSigningKey") + part(
         cache, "private final class RemoteCache", "public static var defaultBaseDirectory") + r"""
+    static var shared: Regression { Regression() }
+    func getSignableCertificate(for serial: String, fallbackPassword: String?) -> ALTCertificate? {
+        // The signed archive is indexed by the exact serial from the portal.
+        guard serial == "0ABC", fallbackPassword == "fixture" else { return nil }
+        return ALTCertificate(serialNumber: serial, privateKey: Data([1]))
+    }
+    static func select(_ mainBundleCertSerial: String?, _ portalCertificates: [PortalCertificate]) -> ALTCertificate? {
+""" + part(flow, "if let mainBundleCertSerial,\n           let certificate = portalCertificates.first",
+           "if portalCertificates.isEmpty") + r"""
+        return nil
+    }
     static func main() throws {
         // Field offsets are relative to the slice. The returned bytes must have
         // a usable zero-based representation even if the input did not.
@@ -127,6 +151,39 @@ struct ALTCertificate { let serialNumber: String; let privateKey: Data }
         let cert = ALTCertificate(serialNumber: "Ab", privateKey: second)
         precondition(canSign(cert, requestedSerial: "ab") && !canSign(cert, requestedSerial: "AC"))
         precondition(!canSign(ALTCertificate(serialNumber: "Ab", privateKey: Data()), requestedSerial: "Ab"))
+
+        // isideload 1.0.2 formats the number without leading zeroes, while
+        // CodeSignKit prints two hex digits per byte. Try every first byte.
+        for firstByte in 1...255 {
+            let fromBundle = String(firstByte, radix: 16) + "f0"
+            let fromPortal = String(format: "%02XF0", firstByte)
+            precondition(matchesBundleSerial(fromBundle, certificateSerial: fromPortal))
+            precondition(matchesBundleSerial(fromPortal, certificateSerial: fromPortal))
+            precondition(shouldReadEmbeddedCertificate(for: fromPortal, bundleSerial: fromBundle))
+            precondition(!shouldReadEmbeddedCertificate(for: fromPortal, bundleSerial: fromBundle + "00"))
+        }
+        let portal = [PortalCertificate(serialNumber: "0ABD", machineIdentifier: "other"),
+                      PortalCertificate(serialNumber: "0ABC", machineIdentifier: "fixture")]
+        precondition(select("abc", portal)?.serialNumber == "0ABC")
+        precondition(select("0ABC", portal)?.machineIdentifier == "fixture")
+        precondition(select("ABC", Array(portal.prefix(1))) == nil)
+        precondition(select("ABC", []) == nil && select(nil, portal) == nil)
+        precondition(select("ABD", portal) == nil)
+        let actual = "0123456789ABCDEF0123456789ABCDEF"
+        precondition(matchesBundleSerial(String(actual.dropFirst()), certificateSerial: actual))
+        for bad in ["", "00", "000abc", "ab:d", "ab c", "abc ", "0xABC", "AＢC", "ABC0", "abd"] {
+            precondition(!matchesBundleSerial(bad, certificateSerial: "0ABC"))
+        }
+        precondition(!matchesBundleSerial("0", certificateSerial: "00"))
+        precondition(!matchesBundleSerial("abc", certificateSerial: "0ABZ"))
+        precondition(shouldReadEmbeddedCertificate(for: "0ABC", bundleSerial: nil))
+        precondition(shouldReadEmbeddedCertificate(for: "0ABC", bundleSerial: ""))
+        precondition(shouldReadEmbeddedCertificate(for: "", bundleSerial: "ABC"))
+        precondition(!shouldReadEmbeddedCertificate(for: "0ABD", bundleSerial: "ABC"))
+        // A metadata match alone never authorizes signing with another key.
+        precondition(!canSign(cert, requestedSerial: "0ABC"))
+        precondition(!canSign(ALTCertificate(serialNumber: "0ABC", privateKey: Data()), requestedSerial: "0ABC"))
+        print("PASS for iloader serial matching across all 255 nonzero first bytes and unrelated archive skips")
 
         let stock = resolvedHeaders(nil)
         precondition(stock.clientInfo == "<stock> <Mac OS X;version> <client>")

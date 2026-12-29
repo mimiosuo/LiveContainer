@@ -159,3 +159,33 @@ settings and invalidates stale Anisette responses. Saved app identity, signing
 settings, server choices and user configuration are retained. The workflow
 exercises the changed Swift paths offline and checks both archives. Apple login
 and device installation require separate confirmation.
+
+## Build 3.8.25
+
+This includes the [3.8.24 fixes](certificate-crash-3824.md) and corrects a
+certificate lookup during an iloader update. A format mismatch can prevent
+reuse of the running certificate and lead to a replacement prompt. It does
+not explain an Apple sign-in rejection or prove which input caused issue 1843.
+
+- [iloader 2.4.8](https://github.com/nab138/iloader/blob/78dc66b5fdc5dcc18b67712b0802e718c61c610f/src-tauri/Cargo.lock#L2620-L2622)
+  uses isideload 1.0.2. The [combined app installer](https://github.com/nab138/isideload/blob/53968d3052fca3ea4696ac99227e2c88daccea6f/isideload/src/sideload/application.rs#L301-L334)
+  writes ALTCertificateID into the embedded SideStore bundle. Its
+  [serial formatter](https://github.com/nab138/isideload/blob/53968d3052fca3ea4696ac99227e2c88daccea6f/isideload/src/sideload/cert_identity.rs#L102-L110)
+  removes leading zero digits. [CodeSignKit](https://github.com/mahee96/CodeSignKit/blob/d0c67710fda9a2646b9e829cb2cf443892728371/Sources/ASN1Helper.swift#L263-L268)
+  removes whole leading zero bytes and prints two digits per remaining byte.
+  The same serial can therefore appear as `ABC` and `0ABC`.
+- SideStore pads an odd-length hexadecimal bundle value for the comparison.
+  It passes the exact certificate serial from the portal into the existing
+  lookup. Keychain names, archive contents, private key requirements and
+  post-import serial checks stay unchanged. Local keys still take priority.
+  The certificate list skips reading an embedded archive declared for another
+  serial. Bundles without a certificate ID retain the earlier lookup behavior.
+- The offline tests exercise all 255 possible nonzero first bytes, a long
+  serial, malformed identifiers, unrelated certificates, missing metadata and
+  the provisioning selection with a simulated portal. The two formats differ
+  for first bytes 01 through 0F. The prevalence on devices is unknown.
+
+After an in-place update, check the existing containers and Certificate
+Management before trying one refresh. Stop if offered unexpected revocation.
+Use a trusted backup for a missing key. This update cannot recover a lost
+key or fix a failure in the desktop installer's provisioning service.
