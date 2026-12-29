@@ -31,3 +31,23 @@ Pins SideStore 31db1ae741a787a0415c3dfef9340062c9a0e88a (0.7.0 / 0702) with the 
 ## Build 3.8.18
 
 Pins SideStore e7645462d6b25b87b7e2016dd561a1d032038c70 (0.7.0 / 0703), minimuxer 6013d69bedeca50b28193f0dafb477874081abe0, and native idevice 9f275a79cc3a6dcc2a14440d8c58fd1778e76d2c. Adds the native build and regression step used by the standalone SideStore workflow, before compiling the embedded app. Includes the native transport backpressure and jktcp 0.1.8 fixes. Existing bundle identity, marketing version, signing and packaging are unchanged. Combined macOS compilation and device acceptance remain unverified; automatic installed-version reconciliation is outstanding.
+
+## Build 3.8.19
+
+The combined build applies `.github/sidesign-client-identity.patch` to SideSign
+`752d1ef602aa792a432ffa1e71646dc1ecf7363c` before compiling SideStore 0703.
+The GrandSlam sign-in request now identifies the embedded client as SideStore
+(`com.SideStore.SideStore`) to address [error -20970](https://github.com/SideStore/SideStore/issues/1861).
+The two fields follow the [SideSign proposal](https://github.com/SideStore/SideSign/pull/15).
+Remove this patch when updating to a dependency that supplies those fields.
+
+The workflow tests the Swift request builder with synthetic inputs and checks
+both IPA executables for the header names. The outer application keeps
+`com.kdt.livecontainer`, version 3.8.15 and its existing entitlements.
+There are no new sign-in attempts, server changes or resets of local state.
+
+For device testing, back up important data and use the same signing account
+and bundle ID to install the combined IPA over the existing app. Verify that
+the previous containers are visible. Try one sign-in with normal two-factor
+authentication, then a refresh. Stop on failure and record only the error code
+and step. Keep passwords, codes, pairing files and tokens private.

@@ -31,7 +31,7 @@ jobs:
         with:
           xcode-version: '27.2'
 
-      - name: Confirm exact SideStore and minimuxer sources
+      - name: Confirm exact SideStore, minimuxer and SideSign sources
         shell: bash
         run: |
           set -euo pipefail
@@ -39,7 +39,16 @@ jobs:
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = "$(git -C Dependencies/PatchedSideStore ls-tree HEAD Dependencies/minimuxer | awk '{print $3}')"
           test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = e7645462d6b25b87b7e2016dd561a1d032038c70
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 6013d69bedeca50b28193f0dafb477874081abe0
+          test "$(git -C Dependencies/PatchedSideStore/Dependencies/SideSign rev-parse HEAD)" = 752d1ef602aa792a432ffa1e71646dc1ecf7363c
           xcodebuild -version
+
+      - name: Apply and test the SideSign client identity patch offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          sidesign=Dependencies/PatchedSideStore/Dependencies/SideSign
+          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-client-identity.patch"
+          python3 .github/test_sidesign_request.py "$sidesign/Sources/DeveloperPortal/Authentication.swift"
 
       - name: Run production Swift regression harness
         run: |

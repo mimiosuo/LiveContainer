@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Exercise the pinned Swift request builder without accounts or network access."""
+from pathlib import Path
+import subprocess
+import sys
+
+
+def fixture(source):
+    # Compile only the production URLRequest construction. The transport, account
+    # handling and dependencies are intentionally outside this offline test.
+    method = source.index("func sendAuthenticationRequest(parameters ")
+    start = source.index("let requestURL = Constants.URLs.grandSlamAuth", method)
+    end = source.index("if let allHeaders = request.allHTTPHeaderFields", start)
+    builder = source[start:end]
+    if "session." in builder or builder.count("URLRequest(") != 1:
+        raise ValueError("review the SideSign request construction boundary")
+
+    return """
+import Foundation
+enum Constants {
+    enum URLs {
+        static let grandSlamAuth = URL(string: "https://example.invalid/auth")!
+    }
+}
+struct FixtureHeaders {
+    let grandSlam = (headerVersion: "1.0.1", userAgent: "test-agent")
+}
+struct ClientFixture {
+    let clientInfo = "test-client"
+}
+let customHeaders = FixtureHeaders()
+let anisetteData = ClientFixture()
+for operation in ["init", "complete", "apptokens"] {
+    let requestParameters: [String: any Sendable] = ["o": operation]
+""" + builder + """
+    precondition(request.httpMethod == "POST")
+    precondition(request.url == Constants.URLs.grandSlamAuth)
+    precondition(request.value(forHTTPHeaderField: "X-Apple-Client-App-Name") == "SideStore")
+    precondition(request.value(forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id") == "com.SideStore.SideStore")
+    precondition(request.value(forHTTPHeaderField: "X-MMe-Client-Info") == "test-client")
+    precondition(request.value(forHTTPHeaderField: "User-Agent") == "test-agent")
+    let body = try PropertyListSerialization.propertyList(from: request.httpBody!, format: nil)
+    let plist = body as! [String: [String: String]]
+    precondition(plist == ["Header": ["Version": "1.0.1"], "Request": ["o": operation]])
+}
+print("PASS: SideSign request identity, client settings and plist for all three sign-in operations")
+"""
+
+
+if __name__ == "__main__":
+    source = Path(sys.argv[1]).read_text(encoding="utf-8")
+    subprocess.run(["swift", "-"], input=fixture(source), text=True, check=True)
