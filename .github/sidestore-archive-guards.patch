@@ -80,14 +80,65 @@ index bb4133f..7c79f26 100644
              if let data = newValue {
                  try? self.keychain.set(data, key: "importedCert_" + serial)
              } else {
+diff --git a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+index 818bde5..f99d3b1 100644
+--- a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
++++ b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+@@ -87,18 +87,20 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+             var keyStoreCert = activeCert.certificate
+             keyStoreCert.machineIdentifier = certificate.machineIdentifier
+
+-            if let mainBundleCertSerial = mainBundleCertSerial, 
+-                mainBundleCertSerial.lowercased() != activeCert.serialNumber.lowercased() 
+-            {
+-                debugLog("[CertificateProvisioningFlow] Active certificate (\(activeCert.serialNumber)) and running bundle certificate (\(mainBundleCertSerial)) mismatch detected. Running Bundle Certificate is still active on the Paid account portal. Using active Keychain certificate.")
++            if let mainBundleCertSerial,
++               !CertificateManager.matchesBundleSerial(mainBundleCertSerial, certificateSerial: activeCert.serialNumber) {
++                debugLog("[CertificateProvisioningFlow] Keeping the active portal certificate for this account.")
+             }
+             return keyStoreCert
+         }
+         
+-        if let mainBundleCertSerial = mainBundleCertSerial,
+-           let certificate = portalCertificates.first(where: { $0.serialNumber.lowercased() == mainBundleCertSerial.lowercased() }),
+-           var cert = CertificateManager.shared.getSignableCertificate(for: mainBundleCertSerial, fallbackPassword: certificate.machineIdentifier) 
+-        {
++        if let mainBundleCertSerial,
++           let certificate = portalCertificates.first(where: {
++               CertificateManager.matchesBundleSerial(mainBundleCertSerial, certificateSerial: $0.serialNumber)
++           }),
++           var cert = CertificateManager.shared.getSignableCertificate(
++               for: certificate.serialNumber, fallbackPassword: certificate.machineIdentifier
++           ) {
+             cert.machineIdentifier = certificate.machineIdentifier
+             debugLog("[CertificateProvisioningFlow] Using running bundle certificate (\(cert.serialNumber)) with valid private key from signable cache.")
+             return cert
 diff --git a/SideStore/Core/Certificates/CertificateManager.swift b/SideStore/Core/Certificates/CertificateManager.swift
-index 3ce947c..62ae6ea 100644
+index 3ce947c..c4336cb 100644
 --- a/SideStore/Core/Certificates/CertificateManager.swift
 +++ b/SideStore/Core/Certificates/CertificateManager.swift
-@@ -46,6 +46,17 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -46,6 +46,35 @@ public final class CertificateManager: @unchecked Sendable {
          }
      }
 
++    // iloader stores an unpadded hexadecimal number in ALTCertificateID.
++    // CodeSignKit prints each byte of a parsed X.509 serial as two digits.
++    // Normalize only the bundle value. All keychain and portal keys stay intact.
++    static func matchesBundleSerial(_ identifier: String, certificateSerial: String) -> Bool {
++        guard !identifier.isEmpty, !certificateSerial.isEmpty,
++              identifier.allSatisfy({ $0.isASCII && $0.isHexDigit }),
++              certificateSerial.allSatisfy({ $0.isASCII && $0.isHexDigit }),
++              certificateSerial.contains(where: { $0 != "0" }) else { return false }
++        let padded = identifier.utf8.count.isMultiple(of: 2) ? identifier : "0" + identifier
++        return padded.caseInsensitiveCompare(certificateSerial) == .orderedSame
++    }
++
++    private static func shouldReadEmbeddedCertificate(for serial: String, bundleSerial: String?) -> Bool {
++        // Older bundles without an ID still use the post-import serial check.
++        guard let id = bundleSerial, !id.isEmpty, !serial.isEmpty else { return true }
++        return matchesBundleSerial(id, certificateSerial: serial)
++    }
++
 +    private static func canSign(_ cert: ALTCertificate, requestedSerial: String) -> Bool {
 +        guard !cert.privateKey.isEmpty, !cert.serialNumber.isEmpty else { return false }
 +        return requestedSerial.isEmpty || cert.serialNumber.caseInsensitiveCompare(requestedSerial) == .orderedSame
@@ -102,7 +153,7 @@ index 3ce947c..62ae6ea 100644
      public static func convert(_ cert: ALTCertificate, password: String?) throws -> Data {
          if let password = password {
              return try cert.encryptedP12Data(password: password)
-@@ -67,6 +78,7 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -67,6 +96,7 @@ public final class CertificateManager: @unchecked Sendable {
          let password = Keychain.shared.signingCertificatePassword
          do {
              let cert = try Self.parse(data, password: password)
@@ -110,7 +161,7 @@ index 3ce947c..62ae6ea 100644
              let active = ActiveSigningCertificate(certificate: cert, p12Data: data, password: password)
              self.activeCertificate = active
              debugLog("[CertificateManager] loadActiveCertificate: Successfully loaded certificate (serial: \(cert.serialNumber)).")
-@@ -90,6 +102,7 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -90,6 +120,7 @@ public final class CertificateManager: @unchecked Sendable {
      public func setActiveCertificate(_ cert: ALTCertificate?) throws {
          if let cert = cert {
              do {
@@ -118,7 +169,7 @@ index 3ce947c..62ae6ea 100644
                  let password = getPassword(for: cert)
                  let p12Data = try Self.convert(cert, password: password)
                  Keychain.shared.signingCertificate = p12Data
-@@ -127,6 +140,10 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -127,6 +158,10 @@ public final class CertificateManager: @unchecked Sendable {
      }
 
      public func saveCertificate(_ cert: ALTCertificate) {
@@ -129,7 +180,7 @@ index 3ce947c..62ae6ea 100644
          debugLog("[CertificateManager] saveCertificate started for serial: \(cert.serialNumber)")
          defer { debugLog("[CertificateManager] saveCertificate completed for serial: \(cert.serialNumber)") }
          
-@@ -137,7 +154,8 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -137,7 +172,8 @@ public final class CertificateManager: @unchecked Sendable {
              Keychain.shared[certificateSerial: cert.serialNumber] = p12Data
              debugLog("[CertificateManager] Successfully saved p12 to keychain")
          } catch {
@@ -139,7 +190,7 @@ index 3ce947c..62ae6ea 100644
          }
          
          let serials = getImportedCertificateSerials()
-@@ -160,12 +178,14 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -160,12 +196,14 @@ public final class CertificateManager: @unchecked Sendable {
          debugLog("[CertificateManager] saveX509Certificate started for serial: \(x509.serialNumber)")
          defer { debugLog("[CertificateManager] saveX509Certificate completed for serial: \(x509.serialNumber)") }
          
@@ -159,7 +210,7 @@ index 3ce947c..62ae6ea 100644
          let serials = getImportedCertificateSerials()
          if !serials.contains(x509.serialNumber) {
              var updatedSerials = serials
-@@ -189,7 +209,8 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -189,7 +227,8 @@ public final class CertificateManager: @unchecked Sendable {
          if let data = Keychain.shared[certificateSerial: serialNumber] {
              if data.isPKCS12 {
                  let savedPassword = getPassword(for: serialNumber)
@@ -169,7 +220,7 @@ index 3ce947c..62ae6ea 100644
                      if let metadata = getCertificateMetadata(for: serialNumber) {
                          cert.machineIdentifier = metadata["machineIdentifier"]
                          cert.machineName = metadata["machineName"]
-@@ -210,7 +231,7 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -210,7 +249,7 @@ public final class CertificateManager: @unchecked Sendable {
              let x509: ALTX509Certificate? = data.isPKCS12
                  ? (try? Self.parse(data, password: getPassword(for: serialNumber)))?.x509
                  : ALTX509Certificate(data: data)
@@ -178,7 +229,16 @@ index 3ce947c..62ae6ea 100644
                  if let metadata = getCertificateMetadata(for: serialNumber) {
                      x509.machineIdentifier = metadata["machineIdentifier"]
                      x509.machineName = metadata["machineName"]
-@@ -290,8 +311,8 @@ public final class CertificateManager: @unchecked Sendable {
+@@ -272,6 +311,8 @@ public final class CertificateManager: @unchecked Sendable {
+
+     private func loadEmbeddedCertificate(for serialNumber: String, fallbackPassword: String?) -> ALTCertificate? {
+         let targetBundle = Bundle.main
++        let identifier = targetBundle.object(forInfoDictionaryKey: Bundle.Info.certificateID) as? String
++        guard Self.shouldReadEmbeddedCertificate(for: serialNumber, bundleSerial: identifier) else { return nil }
+         if FileManager.default.fileExists(atPath: targetBundle.certificateURL.path),
+            let data = try? Data(contentsOf: targetBundle.certificateURL)
+         {
+@@ -290,8 +331,8 @@ public final class CertificateManager: @unchecked Sendable {
              var tried = Set<String?>()
              for (_, password) in possiblePasswords where tried.insert(password).inserted {
                  guard let cert = try? ALTCertificate(p12Data: data, password: password) else { continue }

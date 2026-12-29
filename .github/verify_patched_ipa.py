@@ -33,7 +33,7 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.24", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.25", "unexpected LiveContainer build")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
