@@ -1,0 +1,88 @@
+diff --git a/Sources/ASN1Helper.swift b/Sources/ASN1Helper.swift
+index b0b7ccf..0a4a4f0 100644
+--- a/Sources/ASN1Helper.swift
++++ b/Sources/ASN1Helper.swift
+@@ -146,46 +146,55 @@ public struct ASN1Helper {
+     }
+
+     // TLV Parsing
+-    public static func parseTLV(from data: Data, at offset: Int = 0) -> (tag: UInt8, value: Data, totalLength: Int)? {
+-        guard offset < data.count else { return nil }
+-        let tag = data[offset]
+-        var current = offset + 1
+-        guard current < data.count else { return nil }
+-
+-        let firstLen = data[current]
+-        current += 1
+-
+-        let length: Int
+-        if (firstLen & 0x80) == 0 {
+-            length = Int(firstLen)
+-        } else {
+-            let numBytes = Int(firstLen & 0x7F)
+-            guard numBytes > 0, current + numBytes <= data.count else { return nil }
+-            var len = 0
+-            for i in 0..<numBytes {
+-                len = (len << 8) | Int(data[current + i])
++    // The offset is relative to the supplied data, including nonzero-based slices.
++    // Bound the decoded length by the bytes remaining before forming any range.
++    private static func field(in data: Data, offset: Int) -> (tag: UInt8, value: Range<Int>)? {
++        guard offset >= 0, offset <= data.count, data.count - offset >= 2 else { return nil }
++        let start = data.startIndex + offset
++        let first = data[start + 1]
++        var cursor = start + 2
++        var length = Int(first)
++        if first & 0x80 != 0 {
++            let width = Int(first & 0x7f)
++            guard width > 0, width <= MemoryLayout<Int>.size,
++                  width <= data.endIndex - cursor else { return nil }
++            length = 0
++            for _ in 0..<width {
++                guard length <= (Int.max >> 8) else { return nil }
++                length = (length << 8) | Int(data[cursor])
++                cursor += 1
+             }
+-            current += numBytes
+-            length = len
+         }
++        guard length <= data.endIndex - cursor else { return nil }
++        return (data[start], cursor..<(cursor + length))
++    }
++
++    /// Check only the outer framing before handing the archive to the PFX reader.
++    public static func isCompleteSequence(_ data: Data) -> Bool {
++        guard let item = field(in: data, offset: 0) else { return false }
++        return item.tag == 0x30 && !item.value.isEmpty && item.value.upperBound == data.endIndex
++    }
+
+-        guard current + length <= data.count else { return nil }
+-        let value = data.subdata(in: current..<current + length)
+-        let total = current + length - offset
+-        return (tag, value, total)
++    public static func parseTLV(from data: Data, at offset: Int = 0) -> (tag: UInt8, value: Data, totalLength: Int)? {
++        guard let item = field(in: data, offset: offset) else { return nil }
++        let size = item.value.upperBound - data.startIndex - offset
++        return (item.tag, data.subdata(in: item.value), size)
+     }
+
+     public static func parseSequenceChildren(from sequenceContent: Data) -> [(tag: UInt8, value: Data, rawDER: Data)] {
+         var items: [(tag: UInt8, value: Data, rawDER: Data)] = []
+         var offset = 0
+         while offset < sequenceContent.count {
+-            guard let tlv = parseTLV(from: sequenceContent, at: offset) else { break }
+-            let raw = sequenceContent.subdata(in: offset..<offset + tlv.totalLength)
+-            items.append((tlv.tag, tlv.value, raw))
+-            offset += tlv.totalLength
++            guard let item = field(in: sequenceContent, offset: offset) else { return [] }
++            let start = sequenceContent.startIndex + offset
++            let end = item.value.upperBound
++            let raw = sequenceContent.subdata(in: start..<end)
++            items.append((item.tag, sequenceContent.subdata(in: item.value), raw))
++            offset = end - sequenceContent.startIndex
+         }
+         return items
+     }
++
+     public static func bitString(_ content: Data) -> Data {
+         return encodeTLV(tag: 0x03, value: Data([0x00]) + content)
+     }

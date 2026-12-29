@@ -1,0 +1,208 @@
+diff --git a/AltStore.xcodeproj/project.pbxproj b/AltStore.xcodeproj/project.pbxproj
+index a511c44..6f9ff8a 100644
+--- a/AltStore.xcodeproj/project.pbxproj
++++ b/AltStore.xcodeproj/project.pbxproj
+@@ -430,7 +430,7 @@
+ 				A8C37033302DA84D0010213A /* XCRemoteSwiftPackageReference "Starscream" */,
+ 				A8C37037302DA8D90010213A /* XCRemoteSwiftPackageReference "SemanticVersion" */,
+ 				A87939D1303A89C9004D9227 /* XCLocalSwiftPackageReference "Dependencies/minimuxer" */,
+-				A8E8DEA43059BC8800F69B47 /* XCRemoteSwiftPackageReference "CodeSignKit" */,
++				A8E8DEA43059BC8800F69B47 /* XCLocalSwiftPackageReference "Dependencies/CodeSignKit" */,
+ 			);
+ 			productRefGroup = BFD2476B2284B9A500981D42 /* Products */;
+ 			projectDirPath = "";
+@@ -958,6 +958,10 @@
+ 			isa = XCLocalSwiftPackageReference;
+ 			relativePath = Dependencies/SideSign;
+ 		};
++		A8E8DEA43059BC8800F69B47 /* XCLocalSwiftPackageReference "Dependencies/CodeSignKit" */ = {
++			isa = XCLocalSwiftPackageReference;
++			relativePath = Dependencies/CodeSignKit;
++		};
+ /* End XCLocalSwiftPackageReference section */
+
+ /* Begin XCRemoteSwiftPackageReference section */
+@@ -1001,14 +1005,6 @@
+ 				minimumVersion = 0.4.0;
+ 			};
+ 		};
+-		A8E8DEA43059BC8800F69B47 /* XCRemoteSwiftPackageReference "CodeSignKit" */ = {
+-			isa = XCRemoteSwiftPackageReference;
+-			repositoryURL = "https://github.com/mahee96/CodeSignKit";
+-			requirement = {
+-				branch = main;
+-				kind = branch;
+-			};
+-		};
+ /* End XCRemoteSwiftPackageReference section */
+
+ /* Begin XCSwiftPackageProductDependency section */
+@@ -1043,12 +1039,12 @@
+ 		};
+ 		A8E8DEA53059BC8800F69B47 /* CodeSignKit */ = {
+ 			isa = XCSwiftPackageProductDependency;
+-			package = A8E8DEA43059BC8800F69B47 /* XCRemoteSwiftPackageReference "CodeSignKit" */;
++			package = A8E8DEA43059BC8800F69B47 /* XCLocalSwiftPackageReference "Dependencies/CodeSignKit" */;
+ 			productName = CodeSignKit;
+ 		};
+ 		A8E8DEA83059BC9800F69B47 /* CodeSignKit */ = {
+ 			isa = XCSwiftPackageProductDependency;
+-			package = A8E8DEA43059BC8800F69B47 /* XCRemoteSwiftPackageReference "CodeSignKit" */;
++			package = A8E8DEA43059BC8800F69B47 /* XCLocalSwiftPackageReference "Dependencies/CodeSignKit" */;
+ 			productName = CodeSignKit;
+ 		};
+ 		A8F5E9AE30422E3600DBD7E1 /* SideSign */ = {
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+index bb4133f..7c79f26 100644
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -87,9 +87,23 @@ public class Keychain
+
+     // MARK: - Dynamic Imported Certificates Storage
+
++    private let certificateWriteLock = NSLock()
++
++    // Remote inventory reads must never replace a saved signing archive with
++    // public-only data, including when a keychain read temporarily fails.
++    func cachePublicCertificate(_ data: Data, serial: String) throws {
++        certificateWriteLock.lock()
++        defer { certificateWriteLock.unlock() }
++        let key = "importedCert_" + serial
++        guard try self.keychain.getData(key) == nil else { return }
++        try self.keychain.set(data, key: key)
++    }
++
+     public subscript(certificateSerial serial: String) -> Data? {
+         get { try? self.keychain.getData("importedCert_" + serial) }
+         set {
++            certificateWriteLock.lock()
++            defer { certificateWriteLock.unlock() }
+             if let data = newValue {
+                 try? self.keychain.set(data, key: "importedCert_" + serial)
+             } else {
+diff --git a/SideStore/Core/Certificates/CertificateManager.swift b/SideStore/Core/Certificates/CertificateManager.swift
+index 3ce947c..62ae6ea 100644
+--- a/SideStore/Core/Certificates/CertificateManager.swift
++++ b/SideStore/Core/Certificates/CertificateManager.swift
+@@ -46,6 +46,17 @@ public final class CertificateManager: @unchecked Sendable {
+         }
+     }
+
++    private static func canSign(_ cert: ALTCertificate, requestedSerial: String) -> Bool {
++        guard !cert.privateKey.isEmpty, !cert.serialNumber.isEmpty else { return false }
++        return requestedSerial.isEmpty || cert.serialNumber.caseInsensitiveCompare(requestedSerial) == .orderedSame
++    }
++
++    private static func requireSigningKey(_ cert: ALTCertificate) throws {
++        guard canSign(cert, requestedSerial: "") else {
++            throw SideSign.CertificateError.invalidData(cause: "The active certificate needs a signing key.")
++        }
++    }
++
+     public static func convert(_ cert: ALTCertificate, password: String?) throws -> Data {
+         if let password = password {
+             return try cert.encryptedP12Data(password: password)
+@@ -67,6 +78,7 @@ public final class CertificateManager: @unchecked Sendable {
+         let password = Keychain.shared.signingCertificatePassword
+         do {
+             let cert = try Self.parse(data, password: password)
++            try Self.requireSigningKey(cert)
+             let active = ActiveSigningCertificate(certificate: cert, p12Data: data, password: password)
+             self.activeCertificate = active
+             debugLog("[CertificateManager] loadActiveCertificate: Successfully loaded certificate (serial: \(cert.serialNumber)).")
+@@ -90,6 +102,7 @@ public final class CertificateManager: @unchecked Sendable {
+     public func setActiveCertificate(_ cert: ALTCertificate?) throws {
+         if let cert = cert {
+             do {
++                try Self.requireSigningKey(cert)
+                 let password = getPassword(for: cert)
+                 let p12Data = try Self.convert(cert, password: password)
+                 Keychain.shared.signingCertificate = p12Data
+@@ -127,6 +140,10 @@ public final class CertificateManager: @unchecked Sendable {
+     }
+
+     public func saveCertificate(_ cert: ALTCertificate) {
++        guard !cert.privateKey.isEmpty else {
++            saveX509Certificate(cert.x509)
++            return
++        }
+         debugLog("[CertificateManager] saveCertificate started for serial: \(cert.serialNumber)")
+         defer { debugLog("[CertificateManager] saveCertificate completed for serial: \(cert.serialNumber)") }
+         
+@@ -137,7 +154,8 @@ public final class CertificateManager: @unchecked Sendable {
+             Keychain.shared[certificateSerial: cert.serialNumber] = p12Data
+             debugLog("[CertificateManager] Successfully saved p12 to keychain")
+         } catch {
+-            debugLog("[CertificateManager] Failed to export/save p12 to keychain: \(error)")
++            debugLog("[CertificateManager] Failed to export signing archive.")
++            return
+         }
+         
+         let serials = getImportedCertificateSerials()
+@@ -160,12 +178,14 @@ public final class CertificateManager: @unchecked Sendable {
+         debugLog("[CertificateManager] saveX509Certificate started for serial: \(x509.serialNumber)")
+         defer { debugLog("[CertificateManager] saveX509Certificate completed for serial: \(x509.serialNumber)") }
+         
+-        if let derData = x509.data {
+-            debugLog("[CertificateManager] derData exists, size: \(derData.count)")
+-            Keychain.shared[certificateSerial: x509.serialNumber] = derData
+-            debugLog("[CertificateManager] Successfully saved der to keychain")
++        guard let derData = x509.data, !derData.isEmpty, !x509.serialNumber.isEmpty else { return }
++        do {
++            try Keychain.shared.cachePublicCertificate(derData, serial: x509.serialNumber)
++        } catch {
++            debugLog("[CertificateManager] Unable to cache the public certificate.")
++            return
+         }
+-        
++
+         let serials = getImportedCertificateSerials()
+         if !serials.contains(x509.serialNumber) {
+             var updatedSerials = serials
+@@ -189,7 +209,8 @@ public final class CertificateManager: @unchecked Sendable {
+         if let data = Keychain.shared[certificateSerial: serialNumber] {
+             if data.isPKCS12 {
+                 let savedPassword = getPassword(for: serialNumber)
+-                if var cert = try? Self.parse(data, password: savedPassword) {
++                if var cert = try? Self.parse(data, password: savedPassword),
++                   Self.canSign(cert, requestedSerial: serialNumber) {
+                     if let metadata = getCertificateMetadata(for: serialNumber) {
+                         cert.machineIdentifier = metadata["machineIdentifier"]
+                         cert.machineName = metadata["machineName"]
+@@ -210,7 +231,7 @@ public final class CertificateManager: @unchecked Sendable {
+             let x509: ALTX509Certificate? = data.isPKCS12
+                 ? (try? Self.parse(data, password: getPassword(for: serialNumber)))?.x509
+                 : ALTX509Certificate(data: data)
+-            if var x509 {
++            if var x509, x509.serialNumber.caseInsensitiveCompare(serialNumber) == .orderedSame {
+                 if let metadata = getCertificateMetadata(for: serialNumber) {
+                     x509.machineIdentifier = metadata["machineIdentifier"]
+                     x509.machineName = metadata["machineName"]
+@@ -290,8 +311,8 @@ public final class CertificateManager: @unchecked Sendable {
+             var tried = Set<String?>()
+             for (_, password) in possiblePasswords where tried.insert(password).inserted {
+                 guard let cert = try? ALTCertificate(p12Data: data, password: password) else { continue }
+-                guard serialNumber.isEmpty || cert.serialNumber.caseInsensitiveCompare(serialNumber) == .orderedSame else {
+-                    debugLog("[CertificateManager] Embedded certificate serial does not match the requested certificate.")
++                guard Self.canSign(cert, requestedSerial: serialNumber) else {
++                    debugLog("[CertificateManager] Embedded certificate has no signing key or a different serial.")
+                     return nil
+                 }
+                 return cert
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 20dbc46..77fa577 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -134,6 +134,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             } catch {
+                 if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
+                 try await handler.checkSignInActive(finishing: false)
++                if let failure = error as? SideSign.ServerError,
++                   case .underlyingError(let code, _) = failure, code == -20970 {
++                    // Invalidate only the transient response. A fresh request
++                    // still requires an explicit submission by the user.
++                    SideSign.AnisetteDataManager.shared.clearCache()
++                }
+                 self.debugLog("[SignInOperation] Waiting for a new user submission.")
+                 await handler.handleSignInResult(.failure(error))
+             }

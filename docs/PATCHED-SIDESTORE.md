@@ -148,3 +148,14 @@ preserve existing certificates on cancellation and check portal inventories
 before issuance. The offline tests compare the old and new verification parsers.
 The build keeps the same dependency pins, app identity, signing settings and
 network configuration. Physical-device validation is still required.
+
+## Build 3.8.24
+
+The [crash investigation](certificate-crash-3824.md) maps the published
+build 569 offset to CodeSignKit's range check. Both the project and SideSign
+compile the patched CodeSignKit revision from the lockfile. The combined build
+also protects stored certificate archives, aligns the default sign-in client
+settings and invalidates stale Anisette responses. Saved app identity, signing
+settings, server choices and user configuration are retained. The workflow
+exercises the changed Swift paths offline and checks both archives. Apple login
+and device installation require separate confirmation.

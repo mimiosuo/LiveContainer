@@ -31,7 +31,16 @@ jobs:
         with:
           xcode-version: '27.2'
 
-      - name: Confirm exact SideStore, minimuxer and SideSign sources
+      - name: Checkout the CodeSignKit revision from the SideStore lockfile
+        uses: actions/checkout@v6
+        with:
+          repository: mahee96/CodeSignKit
+          ref: d0c67710fda9a2646b9e829cb2cf443892728371
+          path: Dependencies/PatchedSideStore/Dependencies/CodeSignKit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm exact SideStore, minimuxer, SideSign and CodeSignKit sources
         shell: bash
         run: |
           set -euo pipefail
@@ -40,6 +49,7 @@ jobs:
           test "$(git -C Dependencies/PatchedSideStore rev-parse HEAD)" = e7645462d6b25b87b7e2016dd561a1d032038c70
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/minimuxer rev-parse HEAD)" = 6013d69bedeca50b28193f0dafb477874081abe0
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/SideSign rev-parse HEAD)" = 752d1ef602aa792a432ffa1e71646dc1ecf7363c
+          test "$(git -C Dependencies/PatchedSideStore/Dependencies/CodeSignKit rev-parse HEAD)" = d0c67710fda9a2646b9e829cb2cf443892728371
           xcodebuild -version
 
       - name: Apply and test the pinned SideSign and SideStore fixes offline
@@ -54,6 +64,10 @@ jobs:
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-catalog.patch"
           git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-verification.patch"
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-signin.patch"
+          git -C Dependencies/PatchedSideStore/Dependencies/CodeSignKit apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/codesignkit-checked-lengths.patch"
+          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-client-cache.patch"
+          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-archive-guards.patch"
+          python3 .github/test_archive_guards.py
           python3 .github/test_signin.py
           python3 .github/test_catalog.py
           python3 .github/test_refresh.py

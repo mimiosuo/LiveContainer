@@ -1,0 +1,198 @@
+diff --git a/Package.swift b/Package.swift
+index 89695b6..1610584 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -32,7 +32,7 @@ let package = Package(
+     dependencies: [
+         .package(url: "https://github.com/apple/swift-crypto.git",    exact: "4.3.1"),
+
+-        .package(url: "https://github.com/mahee96/CodeSignKit.git",   branch: "main"),
++        .package(path: "../CodeSignKit"),
+         .package(url: "https://github.com/mahee96/GSACryptoKit.git",  branch: "main"),
+         .package(url: "https://github.com/SideStore/libdeflate",      branch: "master"),
+         .package(url: "https://github.com/mahee96/AnisetteKit.git",   branch: "main"),
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 573efed..d55dc0d 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -244,17 +244,71 @@ public final class AnisetteDataManager: @unchecked Sendable {
+     private var localProvider: AnisetteClient?
+     private var isCaching: Bool = false
+
+-    private struct RemoteAnisetteCacheEntry {
+-        let serverURL: URL
+-        let identifier: UUID
+-        let data: AnisetteData
+-        let newAdiBlob: Data?
+-        let timestamp: Date
+-    }
+-    private var remoteCache: RemoteAnisetteCacheEntry?
+-    
++    // A provider can finish after a settings change or a sign-out. Only the
++    // latest lookup may populate this process-local cache.
++    private final class RemoteCache: @unchecked Sendable {
++        private struct Entry {
++            let server: URL
++            let identifier: UUID
++            let headers: AnisetteRequestHeaders
++            let provision: Data
++            let data: AnisetteData
++            let timestamp: TimeInterval
++        }
++
++        private let lock = NSLock()
++        private var entry: Entry?
++        private var generation: UInt64 = 0
++
++        func clear() {
++            lock.lock()
++            defer { lock.unlock() }
++            generation &+= 1
++            entry = nil
++        }
++
++        func lookup(server: URL, identifier: UUID, headers: AnisetteRequestHeaders,
++                    blob: Data?, now: TimeInterval) -> (hit: AnisetteData?, ticket: UInt64) {
++            lock.lock()
++            defer { lock.unlock() }
++            if let entry, entry.server == server, entry.identifier == identifier,
++               entry.headers == headers, let blob, !blob.isEmpty,
++               now >= entry.timestamp, now - entry.timestamp < Constants.Anisette.remoteCacheDuration,
++               entry.provision == Data(SHA256.hash(data: blob)) {
++                return (entry.data, generation)
++            }
++            generation &+= 1
++            entry = nil
++            return (nil, generation)
++        }
++
++        func store(ticket: UInt64, server: URL, identifier: UUID, headers: AnisetteRequestHeaders,
++                   blob: Data?, data: AnisetteData, now: TimeInterval) {
++            guard let blob, !blob.isEmpty else { return }
++            let digest = Data(SHA256.hash(data: blob))
++            lock.lock()
++            defer { lock.unlock() }
++            guard generation == ticket else { return }
++            entry = Entry(server: server, identifier: identifier, headers: headers,
++                          provision: digest, data: data, timestamp: now)
++        }
++    }
++
++    private let remoteCache = RemoteCache()
++
+     public func clearCache() {
+-        remoteCache = nil
++        remoteCache.clear()
++    }
++
++    private static func resolvedHeaders(_ supplied: AnisetteRequestHeaders?) -> AnisetteRequestHeaders {
++        var result = supplied ?? AnisetteRequestHeaders()
++        // Only adjust the stock client's OS label. Keep custom clients and the
++        // persisted configuration, device identifier, and provision unchanged.
++        let info = result.clientInfo ?? Constants.Anisette.defaultClientInfo
++        if info == Constants.Anisette.defaultClientInfo {
++            result.clientInfo = info.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
++        }
++        return result
+     }
+
+     public static var defaultBaseDirectory: URL {
+@@ -422,44 +476,39 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             throw AnisetteError.modeNotConfigured
+         }
+
++        try Task.checkCancellation()
++        let effective = Self.resolvedHeaders(headers)
++        var ticket: UInt64?
+         if case .remote(let serverURL) = resolvedMode {
+-            if let cache = remoteCache,
+-               cache.serverURL == serverURL,
+-               cache.identifier == identifier,
+-               Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
+-            {
+-                debugLog("[AnisetteDataManager] Reusing cached remote Anisette data for \(serverURL.absoluteString) (age: \(String(format: "%.1fs", Date().timeIntervalSince(cache.timestamp))))")
+-                return (cache.data, cache.newAdiBlob)
+-            }
++            let lookup = remoteCache.lookup(server: serverURL, identifier: identifier, headers: effective,
++                                            blob: existingAdiBlob, now: Date().timeIntervalSinceReferenceDate)
++            // The caller already has this provision. Do not write it back from cache.
++            if let hit = lookup.hit { return (hit, nil) }
++            ticket = lookup.ticket
+         }
+
+-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        let clientInfo = effective.clientInfo ?? Constants.Anisette.defaultClientInfo
+         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
+
+         do {
+             let (rawHeaders, newBlob) = try await client.getAnisetteData(
+                 identifier: identifier,
+                 storage: .memory(existingBlob: existingAdiBlob),
+-                headers: headers
++                headers: effective
+             )
+
+             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
+
+-            if case .remote(let serverURL) = resolvedMode {
+-                remoteCache = RemoteAnisetteCacheEntry(
+-                    serverURL: serverURL,
+-                    identifier: identifier,
+-                    data: anisetteData,
+-                    newAdiBlob: newBlob,
+-                    timestamp: Date()
+-                )
++            try Task.checkCancellation()
++            if case .remote(let serverURL) = resolvedMode, let ticket {
++                remoteCache.store(ticket: ticket, server: serverURL, identifier: identifier, headers: effective,
++                                  blob: newBlob ?? existingAdiBlob, data: anisetteData,
++                                  now: Date().timeIntervalSinceReferenceDate)
+             }
+
+             return (anisetteData, newBlob)
+         } catch {
+-            if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
+-                remoteCache = nil
+-            }
++            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+             if let errorHandler = onError {
+                 let shouldContinue = try await errorHandler(error)
+                 guard shouldContinue else {
+diff --git a/Sources/Certificates/PKCS12Parser.swift b/Sources/Certificates/PKCS12Parser.swift
+index 192935c..e7a1948 100644
+--- a/Sources/Certificates/PKCS12Parser.swift
++++ b/Sources/Certificates/PKCS12Parser.swift
+@@ -11,6 +11,9 @@ import CodeSignKit
+
+ public enum PKCS12Parser {
+     public static func extract(_ data: Data, password: String?) throws -> (cert: Data, key: Data) {
++        guard CodeSignKit.ASN1Helper.isCompleteSequence(data) else {
++            throw CertificateError.pkcs12ImportFailed(cause: "The signing archive is incomplete or unreadable.")
++        }
+         do {
+             let parser = try CodeSignKit.PKCS12Parser(p12Data: data, password: password ?? "")
+             guard let certDER = parser.leafCertificate?.rawDER else {
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 900d63f..107eec6 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -310,13 +310,18 @@ public extension DeveloperPortal {
+         request.httpMethod = "POST"
+         request.httpBody = plistData
+
++        // Use the same user agent that supplied this sign-in's Anisette data,
++        // unless a dedicated GrandSlam override was explicitly configured.
++        let clientAgent = anisetteData.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
++        let useClientAgent = h.grandSlam.userAgent == Constants.GrandSlam.userAgent
++            && !clientAgent.isEmpty && clientAgent.rangeOfCharacter(from: .controlCharacters) == nil
+         let headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+             "X-MMe-Client-Info": anisetteData.clientInfo,
+             "X-Apple-Client-App-Name": "SideStore",
+             "X-Apple-I-Client-Bundle-Id": "com.SideStore.SideStore",
+             "Accept": "*/*",
+-            "User-Agent": h.grandSlam.userAgent,
++            "User-Agent": useClientAgent ? clientAgent : h.grandSlam.userAgent,
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
