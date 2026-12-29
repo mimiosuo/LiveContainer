@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Exercise the dependency parser, certificate cache and sign-in cache without network or accounts."""
+from pathlib import Path
+import json
+import subprocess
+import tempfile
+
+
+def part(text, begin, end):
+    start = text.index(begin)
+    return text[start:text.index(end, start + len(begin))] + "\n"
+
+
+def fixture():
+    store = Path("Dependencies/PatchedSideStore")
+    deps = store / "Dependencies"
+    sign = deps / "SideSign"
+    source = sign / "Sources"
+    project = store / "AltStore.xcodeproj"
+    pins = json.loads((project / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved").read_text())
+    pin = next(x for x in pins["pins"] if x["identity"] == "codesignkit")
+    assert pin["state"]["revision"] == "d0c67710fda9a2646b9e829cb2cf443892728371"
+    pbx = (project / "project.pbxproj").read_text()
+    assert "relativePath = Dependencies/CodeSignKit;" in pbx
+    assert 'XCRemoteSwiftPackageReference "CodeSignKit"' not in pbx
+    assert '.package(path: "../CodeSignKit")' in (sign / "Package.swift").read_text()
+    archive = (source / "Certificates/PKCS12Parser.swift").read_text()
+    assert archive.index("ASN1Helper.isCompleteSequence(data)") < archive.index("try CodeSignKit.PKCS12Parser")
+    asn = (deps / "CodeSignKit/Sources/ASN1Helper.swift").read_text()
+    keychain = (store / "AltStore/Core/Components/Keychain.swift").read_text()
+    manager = (store / "SideStore/Core/Certificates/CertificateManager.swift").read_text()
+    assert "try Keychain.shared.cachePublicCertificate" in manager
+    assert manager.count("try Self.requireSigningKey(cert)") == 2
+    assert manager.count("Self.canSign(cert, requestedSerial: serialNumber)") == 2
+    auth = (store / "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift").read_text()
+    assert "code == -20970" in auth and "SideSign.AnisetteDataManager.shared.clearCache()" in auth
+    cache = (source / "Anisette/AnisetteDataManager.swift").read_text()
+    assert "blob: newBlob ?? existingAdiBlob" in cache
+    assert "if let hit = lookup.hit { return (hit, nil) }" in cache
+    return r"""
+import Foundation
+import CryptoKit
+
+enum ASN1Helper {
+""" + part(asn, "// TLV Parsing", "public static func bitString(") + r"""
+}
+
+enum StoreError: Error { case unavailable }
+final class Storage {
+    var values: [String: Data] = [:]
+    var unavailable = false
+    func getData(_ key: String) throws -> Data? {
+        if unavailable { throw StoreError.unavailable }
+        return values[key]
+    }
+    func set(_ data: Data, key: String) throws { values[key] = data }
+    func remove(_ key: String) throws { values[key] = nil }
+}
+final class TestKeychain {
+    let keychain = Storage()
+""" + part(keychain, "private let certificateWriteLock", "private init()") + r"""
+}
+
+enum Constants {
+    enum Anisette {
+        static let remoteCacheDuration: TimeInterval = 30
+        static let defaultClientInfo = "<stock> <macOS;version> <client>"
+    }
+}
+struct AnisetteRequestHeaders: Equatable, Sendable {
+    var clientInfo: String? = nil
+    var userAgent: String? = nil
+}
+struct AnisetteData: Equatable, Sendable { let value: Int }
+struct ALTCertificate { let serialNumber: String; let privateKey: Data }
+
+@main struct Regression {
+""" + part(manager, "private static func canSign", "private static func requireSigningKey") + part(
+        cache, "private final class RemoteCache", "public static var defaultBaseDirectory") + r"""
+    static func main() throws {
+        // Field offsets are relative to the slice. The returned bytes must have
+        // a usable zero-based representation even if the input did not.
+        let slice = Data([90, 91, 0x30, 5, 2, 1, 7, 4, 0]).dropFirst(2)
+        precondition(slice.startIndex != 0 && ASN1Helper.isCompleteSequence(slice))
+        let seq = ASN1Helper.parseTLV(from: slice)!
+        precondition(seq.tag == 0x30 && seq.totalLength == slice.count && seq.value[0] == 2)
+        let children = ASN1Helper.parseSequenceChildren(from: slice.dropFirst(2))
+        precondition(children.count == 2 && children[0].rawDER == Data([2, 1, 7]))
+        precondition(children[0].value == Data([7]) && children[1].value.isEmpty)
+        let last = ASN1Helper.parseTLV(from: slice, at: 5)!
+        precondition(last.tag == 4 && last.value.isEmpty && last.totalLength == 2)
+        for offset in [-1, Int.min, Int.max, slice.count, slice.count - 1] {
+            precondition(ASN1Helper.parseTLV(from: slice, at: offset) == nil)
+        }
+        let long = Data([4, 0x81, 128]) + Data(repeating: 3, count: 128)
+        precondition(ASN1Helper.parseTLV(from: long)?.totalLength == 131)
+        for n in 0..<long.count {
+            precondition(ASN1Helper.parseTLV(from: long.prefix(n)) == nil)
+        }
+        for width in 1...127 {
+            let bad = Data([0x30, 0x80 | UInt8(width)]) + Data(repeating: 0xff, count: width)
+            precondition(ASN1Helper.parseTLV(from: bad) == nil)
+        }
+        // A signed-length overflow once reached the range constructor at line 173.
+        let negative = Data([0x30, 0x88, 0x80, 0, 0, 0, 0, 0, 0, 0])
+        let maxLength = Data([0x30, 0x88, 0x7f]) + Data(repeating: 0xff, count: 7)
+        for malformed in [Data(), Data([0x30]), Data([0x30, 0x80]), negative, maxLength] {
+            precondition(ASN1Helper.parseTLV(from: malformed) == nil)
+            precondition(!ASN1Helper.isCompleteSequence(malformed))
+        }
+        precondition(!ASN1Helper.isCompleteSequence(Data([0x30, 0])))
+        precondition(!ASN1Helper.isCompleteSequence(Data([0x30, 1, 7, 0])))
+        precondition(ASN1Helper.parseSequenceChildren(from: Data([2, 1, 7]) + negative).isEmpty)
+
+        let storage = TestKeychain()
+        let first = Data([1]), second = Data([2])
+        try storage.cachePublicCertificate(first, serial: "A")
+        precondition(storage[certificateSerial: "A"] == first)
+        storage[certificateSerial: "A"] = second
+        try storage.cachePublicCertificate(first, serial: "A")
+        precondition(storage[certificateSerial: "A"] == second)
+        storage.keychain.unavailable = true
+        do { try storage.cachePublicCertificate(first, serial: "A"); fatalError() }
+        catch StoreError.unavailable {}
+        storage.keychain.unavailable = false
+        precondition(storage[certificateSerial: "A"] == second)
+        let cert = ALTCertificate(serialNumber: "Ab", privateKey: second)
+        precondition(canSign(cert, requestedSerial: "ab") && !canSign(cert, requestedSerial: "AC"))
+        precondition(!canSign(ALTCertificate(serialNumber: "Ab", privateKey: Data()), requestedSerial: "Ab"))
+
+        let stock = resolvedHeaders(nil)
+        precondition(stock.clientInfo == "<stock> <Mac OS X;version> <client>")
+        let custom = AnisetteRequestHeaders(clientInfo: "<custom> <macOS;v>", userAgent: "chosen")
+        precondition(resolvedHeaders(custom) == custom)
+        let c = RemoteCache(), server = URL(string: "https://example.invalid/")!, id = UUID()
+        let answer = AnisetteData(value: 1)
+        func lookup(_ time: TimeInterval, _ headers: AnisetteRequestHeaders = stock,
+                    _ blob: Data? = first, _ url: URL = server, _ identifier: UUID = id)
+            -> (hit: AnisetteData?, ticket: UInt64) {
+            c.lookup(server: url, identifier: identifier, headers: headers, blob: blob, now: time)
+        }
+        func fill(_ ticket: UInt64) {
+            c.store(ticket: ticket, server: server, identifier: id, headers: stock,
+                    blob: first, data: answer, now: 100)
+        }
+        fill(lookup(100, stock, nil).ticket)
+        precondition(lookup(129.9).hit == answer)
+        precondition(lookup(130).hit == nil)
+        let pending = lookup(130).ticket
+        c.clear()
+        fill(pending)
+        precondition(lookup(110).hit == nil)
+        for change in 0...6 {
+            fill(lookup(100, stock, nil).ticket)
+            precondition(lookup(101).hit == answer)
+            switch change {
+            case 0: precondition(lookup(99).hit == nil)
+            case 1: precondition(lookup(110, custom).hit == nil)
+            case 2: precondition(lookup(110, stock, nil).hit == nil)
+            case 3: precondition(lookup(110, stock, second).hit == nil)
+            case 4: precondition(lookup(110, stock, first, server.appendingPathComponent("other")).hit == nil)
+            case 5: precondition(lookup(110, stock, first, server, UUID()).hit == nil)
+            default: precondition(lookup(110, stock, Data()).hit == nil)
+            }
+        }
+        let early = lookup(125).ticket
+        _ = lookup(126, custom)
+        fill(early)
+        precondition(lookup(127).hit == nil)
+        print("PASS for CodeSignKit length and slice checks, certificate storage, signability and Anisette cache boundaries")
+    }
+}
+"""
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "ArchiveRegression.swift"
+        source.write_text(fixture(), encoding="utf-8")
+        binary = Path(tmp) / "check"
+        subprocess.run(["swiftc", "-swift-version", "5", "-O", "-parse-as-library",
+                        str(source), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=30)

@@ -16,22 +16,31 @@ def fixture(source):
     if "session." in builder or builder.count("URLRequest(") != 1:
         raise ValueError("review the SideSign request construction boundary")
 
-    return """
+    return r"""
 import Foundation
 enum Constants {
+    enum GrandSlam { static let userAgent = "stock" }
     enum URLs {
         static let grandSlamAuth = URL(string: "https://example.invalid/auth")!
     }
 }
 struct FixtureHeaders {
-    let grandSlam = (headerVersion: "1.0.1", userAgent: "test-agent")
+    var grandSlam = (headerVersion: "1.0.1", userAgent: "stock")
 }
 struct ClientFixture {
     let clientInfo = "test-client"
+    let userAgent: String
 }
-let customHeaders = FixtureHeaders()
-let anisetteData = ClientFixture()
-for operation in ["init", "complete", "apptokens"] {
+for (configured, provisioned, expected) in [
+    ("stock", "provider", "provider"),
+    ("test-agent", "provider", "test-agent"),
+    ("stock", " ", "stock"),
+    ("stock", "bad\r\nvalue", "stock")
+] {
+  var customHeaders = FixtureHeaders()
+  customHeaders.grandSlam.userAgent = configured
+  let anisetteData = ClientFixture(userAgent: provisioned)
+  for operation in ["init", "complete", "apptokens"] {
     let requestParameters: [String: any Sendable] = ["o": operation]
 """ + builder + """
     precondition(request.httpMethod == "POST")
@@ -39,12 +48,13 @@ for operation in ["init", "complete", "apptokens"] {
     precondition(request.value(forHTTPHeaderField: "X-Apple-Client-App-Name") == "SideStore")
     precondition(request.value(forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id") == "com.SideStore.SideStore")
     precondition(request.value(forHTTPHeaderField: "X-MMe-Client-Info") == "test-client")
-    precondition(request.value(forHTTPHeaderField: "User-Agent") == "test-agent")
+    precondition(request.value(forHTTPHeaderField: "User-Agent") == expected)
     let body = try PropertyListSerialization.propertyList(from: request.httpBody!, format: nil)
     let plist = body as! [String: [String: String]]
     precondition(plist == ["Header": ["Version": "1.0.1"], "Request": ["o": operation]])
+  }
 }
-print("PASS: SideSign request identity, client settings and plist for all three sign-in operations")
+print("PASS for 12 sign-in request variants, paired agents, overrides and plist contents")
 """
 
 
