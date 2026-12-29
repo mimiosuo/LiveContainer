@@ -1,0 +1,378 @@
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 9397828..1534efe 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -128,7 +128,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
+         }
+     }
+
+-    private func scheduleExpirationWarning(for altStoreApp: InstalledApp?, in context: NSManagedObjectContext) async {
++    func scheduleExpirationWarning(for altStoreApp: InstalledApp?, in context: NSManagedObjectContext) async {
+         #if !targetEnvironment(simulator)
+         guard let altStoreApp else { return }
+         do {
+diff --git a/SideStore/Core/Certificates/CertificateManager.swift b/SideStore/Core/Certificates/CertificateManager.swift
+index c4bdf6f..3ce947c 100644
+--- a/SideStore/Core/Certificates/CertificateManager.swift
++++ b/SideStore/Core/Certificates/CertificateManager.swift
+@@ -285,25 +285,16 @@ public final class CertificateManager: @unchecked Sendable {
+                 ("nil", nil)
+             ]
+
+-            var signableCert: ALTCertificate?
+-            for (pwdName, password) in possiblePasswords {
+-                verboseLog("[CertificateManager] getSignableCertificate: Attempting decryption with password source '\(pwdName)'...")
+-                if let cert = try? ALTCertificate(p12Data: data, password: password) {
+-                    signableCert = cert
+-                    if cert.serialNumber.lowercased() == serialNumber.lowercased() {
+-                        debugLog("[CertificateManager] getSignableCertificate: Decrypted embedded p12 using '\(pwdName)' with matching serial '\(cert.serialNumber)'.")
+-                        break
+-                    } else {
+-                        verboseLog("[CertificateManager] getSignableCertificate: Decrypted embedded p12 using '\(pwdName)', but serial mismatch (certSerial: \(cert.serialNumber), targetSerial: \(serialNumber)).")
+-                    }
+-                } else {
+-                    verboseLog("[CertificateManager] getSignableCertificate: Failed to decrypt embedded p12 using password source '\(pwdName)'.")
++            // A successful parse identifies this file. Another password cannot
++            // turn it into the certificate requested by a different app.
++            var tried = Set<String?>()
++            for (_, password) in possiblePasswords where tried.insert(password).inserted {
++                guard let cert = try? ALTCertificate(p12Data: data, password: password) else { continue }
++                guard serialNumber.isEmpty || cert.serialNumber.caseInsensitiveCompare(serialNumber) == .orderedSame else {
++                    debugLog("[CertificateManager] Embedded certificate serial does not match the requested certificate.")
++                    return nil
+                 }
+-            }
+-
+-            if signableCert != nil || serialNumber.isEmpty {
+-                debugLog("[CertificateManager] getSignableCertificate: Returning certificate (serial: '\(signableCert?.serialNumber ?? "nil")', targetSerial: '\(serialNumber)').")
+-                return signableCert
++                return cert
+             }
+         }
+         return nil
+diff --git a/SideStore/Core/Operations/OperationContexts.swift b/SideStore/Core/Operations/OperationContexts.swift
+index 7905d00..051a9c0 100644
+--- a/SideStore/Core/Operations/OperationContexts.swift
++++ b/SideStore/Core/Operations/OperationContexts.swift
+@@ -214,11 +214,59 @@ class PipelineOperationContext: OperationContext
+     }
+ }
+
++// Both refresh paths use exactly the same profile-to-record mapping.
+ struct PendingProfileBatch {
+     let bundleID: String
+-    let profiles: [Data]
+-    let app: InstalledApp?
++    let appID: NSManagedObjectID
+     let certStatus: CertificateStatus?
++    let profiles: [String: ALTProvisioningProfile]
++    let main: ALTProvisioningProfile
++    let targetID: String
++    let sourceID: String
++    let useMainProfile: Bool
++
++    init(context: InstallAppOperationContext) throws {
++        guard let app = context.installedApp, let source = context.targetAppBundle,
++              let profiles = context.provisioningProfiles,
++              let main = profiles[context.targetBundleIdentifier] else {
++            throw OperationError.invalidParameters("Missing app or main refresh profile for \(context.targetBundleIdentifier)")
++        }
++        self.bundleID = context.bundleIdentifier
++        self.appID = app.objectID
++        self.certStatus = context.targetCertStatus
++        self.profiles = profiles
++        self.main = main
++        self.targetID = context.targetBundleIdentifier
++        self.sourceID = source.bundleIdentifier
++        self.useMainProfile = context.useMainProfile
++    }
++
++    var installationData: [Data] {
++        // Overrides can associate the same profile with several extensions.
++        var seen: Set<Data> = [main.data]
++        var payloads = [main.data]
++        for (id, profile) in profiles where id != targetID {
++            if seen.insert(profile.data).inserted { payloads.append(profile.data) }
++        }
++        return payloads
++    }
++
++    // Only call on the destination context's queue after all installs succeed.
++    func updateRecord(in context: NSManagedObjectContext) throws -> InstalledApp {
++        guard let app = try context.existingObject(with: appID) as? InstalledApp, !app.isDeleted else {
++            throw OperationError.invalidParameters("Missing refresh record for \(bundleID)")
++        }
++        app.update(provisioningProfile: main)
++        if let certStatus { app.certificateStatus = certStatus }
++        for item in app.appExtensions {
++            let id = item.bundleIdentifier
++            let key = id.hasPrefix(sourceID + ".") ? targetID + String(id.dropFirst(sourceID.count)) : id
++            if let profile = profiles[key] ?? profiles[item.resignedBundleIdentifier] ?? (useMainProfile ? main : nil) {
++                item.update(provisioningProfile: profile)
++            }
++        }
++        return app
++    }
+ }
+
+ final class SharedPipelineContext: @unchecked Sendable
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index bf23bf8..b7fb1a3 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -21,23 +21,12 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         try await super.executePreconditionCheck(parentProgress: parentProgress)
+         
+-        guard let profiles = self.context.provisioningProfiles else {
+-            throw OperationError.invalidParameters("RefreshAppOperation.execute: self.context.provisioningProfiles is nil")
+-        }
+-        
+-        guard let appBundle = self.context.targetAppBundle else {
+-            throw OperationError.invalidParameters("RefreshAppOperation: context.targetAppBundle is nil")
+-        }
++        let batch = try PendingProfileBatch(context: self.context)
+         self.setProgress(10)
+         
+         if self.context.isCellularRefreshGroup {
+             debugLog("[RefreshAppOperation] Queueing \(self.context.bundleIdentifier) into batch profile injection (isCellularRefreshGroup = true)")
+-            self.context.sharedContext.addPendingProfileBatch(PendingProfileBatch(
+-                bundleID: self.context.bundleIdentifier,
+-                profiles: profiles.values.map { $0.data },
+-                app: self.context.installedApp,
+-                certStatus: self.context.targetCertStatus
+-            ))
++            self.context.sharedContext.addPendingProfileBatch(batch)
+             self.setProgress(85)
+             guard let app = self.context.installedApp else {
+                 throw OperationError.invalidParameters("RefreshAppOperation: context.installedApp is nil")
+@@ -46,9 +35,11 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         do {
++            try Task.checkCancellation()
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            for p in profiles {
+-                try await installProvisioningProfiles(p.value.data)
++            for data in batch.installationData {
++                try Task.checkCancellation()
++                try await installProvisioningProfiles(data)
+             }
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+@@ -60,30 +51,10 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         let dbContext = self.context.dbBackgroundContext
+         
+         let installedApp = try await dbContext.perform {
+-            try self.updateInstalledApp(for: appBundle, profiles: profiles, in: dbContext)
++            try batch.updateRecord(in: dbContext)
+         }
+         
+         self.setProgress(100)
+         return installedApp
+     }
+-    
+-    private func updateInstalledApp(for appBundle: ALTApplication, profiles: [String: ALTProvisioningProfile], in dbContext: NSManagedObjectContext) throws -> InstalledApp {
+-        self.setProgress(self.progress.completedUnitCount + 1)
+-        
+-        guard let mainApp = self.context.installedApp,
+-              let installedApp = dbContext.object(with: mainApp.objectID) as? InstalledApp else {
+-            throw OperationError.invalidParameters("Could not find installed database record for '\(appBundle.name)'")
+-        }
+-        installedApp.update(provisioningProfile: profiles.values.first!)
+-        
+-        if let certStatus = self.context.targetCertStatus {
+-            installedApp.certificateStatus = certStatus
+-        }
+-
+-        for installedExtension in installedApp.appExtensions {
+-            guard let provisioningProfile = profiles[installedExtension.bundleIdentifier] else { continue }
+-            installedExtension.update(provisioningProfile: provisioningProfile)
+-        }
+-        return installedApp
+-    }
+ }
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index a76344e..f833ec2 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -217,7 +217,8 @@ final class PipelineRunner: Sendable
+             let injectOp = try InjectBatchProfilesOperation(
+                 batches: Array(group.sharedContext.pendingProfiles.values),
+                 context: injectContext,
+-                onAppCompleted: { [weak self] bundleID in
++                onAppCompleted: { [weak self] bundleID, app in
++                    group.set(.success(app), forAppWithBundleIdentifier: bundleID)
+                     if let op = operations.first(where: { $0.bundleIdentifier == bundleID }) {
+                         self?.progress.progress(for: op)?.completedUnitCount = 100
+                     }
+@@ -248,6 +249,12 @@ final class PipelineRunner: Sendable
+                 debugLog("[AppManager] performOperation: completed successfully. progress was reset for installedApp: \(result.bundleIdentifier)")
+             }
+             
++            // The profile is still pending. Injection publishes the saved record and
++            // refreshes widgets once for the group, including partial successes.
++            if group.isCellularRefreshGroup && group.sharedContext.pendingProfiles[operation.bundleIdentifier] != nil {
++                return
++            }
++
+             // persist the result
+             let bundleID = result.bundleIdentifier
+             let dbContext = group.dbContext
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index 0d6bb0c..1f5c26d 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -12,12 +12,12 @@ import SideSign
+
+ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOperationContext, Void>, @unchecked Sendable {
+     let batches: [PendingProfileBatch]
+-    var onAppCompleted: (@Sendable (String) -> Void)?
++    private let onAppCompleted: ((String, InstalledApp) -> Void)?
+
+     init(
+         batches: [PendingProfileBatch],
+         context: StandaloneOperationContext,
+-        onAppCompleted: (@Sendable (String) -> Void)? = nil
++        onAppCompleted: ((String, InstalledApp) -> Void)? = nil
+     ) throws {
+         self.batches = batches
+         self.onAppCompleted = onAppCompleted
+@@ -40,29 +40,48 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+
+         debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
+
++        let dbContext = self.context.dbBackgroundContext
++        var refreshedStore: InstalledApp?
++        var savedAny = false
++        var failure: Error?
++        try Task.checkCancellation()
+         await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-        for batch in self.batches {
+-            debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
+-            for profileData in batch.profiles {
+-                try await installProvisioningProfiles(profileData)
+-            }
+-
+-            if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
+-                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+-                try await dbContext.perform {
+-                    if let certStatus = batch.certStatus {
+-                        installedApp.certificateStatus = certStatus
+-                    }
+-                    if dbContext.hasChanges {
+-                        try dbContext.save()
++        do {
++            for batch in self.batches {
++                for data in batch.installationData {
++                    try Task.checkCancellation()
++                    try await installProvisioningProfiles(data)
++                }
++                let app = try await dbContext.perform {
++                    let app = try batch.updateRecord(in: dbContext)
++                    do {
++                        if dbContext.hasChanges { try dbContext.save() }
++                    } catch {
++                        // Only revert this record and its extensions. An earlier app
++                        // in the batch may already have been persisted successfully.
++                        for item in app.appExtensions { dbContext.refresh(item, mergeChanges: false) }
++                        dbContext.refresh(app, mergeChanges: false)
++                        throw error
+                     }
++                    return app
+                 }
++                savedAny = true
++                if batch.bundleID == StoreApp.altstoreAppID { refreshedStore = app }
++                self.onAppCompleted?(batch.bundleID, app)
+             }
+-
+-            self.onAppCompleted?(batch.bundleID)
+-            debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++        } catch {
++            failure = error
+         }
++
++        // Restore the connection even after cancellation, an install failure or a save error.
+         await CellularRefreshManager.shared.turnOnDataIfNeeded()
++        if let refreshedStore {
++            await AppManager.shared.scheduleExpirationWarning(for: refreshedStore, in: dbContext)
++        }
++        if savedAny {
++            await WidgetDataManager.publishCurrentInstalledApps(in: dbContext)
++        }
++        if let failure { throw failure }
+         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+         self.setProgress(100)
+     }
+diff --git a/SideStore/Core/Shortcuts/CellularRefreshManager.swift b/SideStore/Core/Shortcuts/CellularRefreshManager.swift
+index bbea37e..af355fb 100644
+--- a/SideStore/Core/Shortcuts/CellularRefreshManager.swift
++++ b/SideStore/Core/Shortcuts/CellularRefreshManager.swift
+@@ -159,13 +159,14 @@ public final class CellularRefreshManager: @unchecked Sendable {
+     private func waitForMinimuxerReady(timeout: TimeInterval) async -> Bool {
+         let deadline = Date().addingTimeInterval(timeout)
+         debugLog("[CellularRefreshManager] Waiting for minimuxer endpoint to become ready (timeout: \(timeout)s)...")
+-        while Date() < deadline {
++        while !Task.isCancelled && Date() < deadline {
+             await minimuxer.network.refreshEndpoint()
+             if case .success(true) = await minimuxer.core.isReady(withNetworkCheck: false) {
+                 debugLog("[CellularRefreshManager] Minimuxer is ready.")
+                 return true
+             }
+-            try? await Task.sleep(nanoseconds: 200_000_000)
++            do { try await Task.sleep(nanoseconds: 200_000_000) }
++            catch { return false }
+         }
+         debugLog("[CellularRefreshManager] Timed out waiting for minimuxer to become ready.")
+         return false
+diff --git a/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift b/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
+index 412e4b6..8da188f 100644
+--- a/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
+@@ -482,11 +482,9 @@ class CertificatesViewModel: ObservableObject {
+                 return isAscending ? cmp == .orderedAscending : cmp == .orderedDescending
+             }
+         case .keys:
+-            return certs.sorted {
+-                let v0 = self.hasPrivateKey(for: $0) ? 1 : 0
+-                let v1 = self.hasPrivateKey(for: $1) ? 1 : 0
+-                return isAscending ? v0 < v1 : v0 > v1
+-            }
++            // A lookup can open the keychain and parse a PKCS#12. Do it once per item.
++            let groups = Dictionary(grouping: certs) { self.hasPrivateKey(for: $0) }
++            return (groups[!isAscending] ?? []) + (groups[isAscending] ?? [])
+         case .type:
+             return certs.sorted {
+                 let t0 = $0.certificateType ?? getBriefInfo(for: $0.data)?.type ?? $0.name
+@@ -498,13 +496,15 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     var groupedCertificatesList: [GroupedCertificates] {
+-        let sorted = sortCertificates(certificates)
++        // Sorting by key presence within key-presence groups has no effect.
++        let sorted = currentGroup == .keys && currentSort == .keys ? certificates : sortCertificates(certificates)
+         switch currentGroup {
+         case .none:
+             return [GroupedCertificates(name: "Certificates", certificates: sorted)]
+         case .keys:
+-            let withKeys    = sorted.filter { self.hasPrivateKey(for: $0) }
+-            let withoutKeys = sorted.filter { !self.hasPrivateKey(for: $0) }
++            let byKey = Dictionary(grouping: sorted) { self.hasPrivateKey(for: $0) }
++            let withKeys = byKey[true] ?? []
++            let withoutKeys = byKey[false] ?? []
+             var groups = [GroupedCertificates]()
+             if !withKeys.isEmpty    { groups.append(GroupedCertificates(name: "Public + Private Keys", certificates: withKeys)) }
+             if !withoutKeys.isEmpty { groups.append(GroupedCertificates(name: "Public Keys Only",      certificates: withoutKeys)) }
+@@ -672,10 +672,10 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     private func isDuplicate(cert: ALTCertificate, importedSerials: [String: (hasPrivateKey: Bool, filename: String)]) -> Bool {
+-        if importedSerials[cert.serialNumber] != nil {
++        if importedSerials[cert.serialNumber]?.hasPrivateKey == true {
+             return true
+         }
+-        if self.certificates.contains(where: { $0.serialNumber == cert.serialNumber }) {
++        if self.certificates.contains(where: { $0.serialNumber == cert.serialNumber && self.hasPrivateKey(for: $0) }) {
+             return true
+         }
+         return false

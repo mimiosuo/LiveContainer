@@ -15,8 +15,8 @@ func performIntentRefresh(identifier: String, mangledTypeName: String, intentPro
     if UserDefaults.isSideStore() {
         try await SideStoreIntentCaller.shared.callRefreshIntent(mangledTypeName: mangledTypeName)
     } else {
-        RefreshHandler.shared.progress = intentProgress
-        try await RefreshHandler.shared.startRefresh(identifier: identifier, mangledName: mangledTypeName)
+        try await RefreshHandler.shared.startRefresh(identifier: identifier, mangledName: mangledTypeName,
+                                                     intentProgress: intentProgress)
     }
 }
 
@@ -68,41 +68,58 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
 
 
 class RefreshHandler: NSObject, RefreshServer {
-    var c: UnsafeContinuation<(), any Error>? = nil
-    var launchContinuation: UnsafeContinuation<(), any Error>? = nil
-    var progress: Progress? = nil
-    var listener: NSXPCListener? = nil
-    var sideStorePid: Int32 = 0
-    var client: RefreshClient? = nil
-    var ext: NSExtension? = nil
-    
-    static var shared = RefreshHandler()
-    
-    func startRefresh(identifier: String, mangledName: String) async throws {
-        if sideStorePid <= 0 || getpgid(sideStorePid) <= 0, let c {
-            c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
-            self.c = nil
-        }
-        
-        if c != nil {
-            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Another refresh task is in progress."])
-        }
-        
-        if listener == nil {
-            guard let listener = startAnonymousListener(self) else {
-                return
-            }
-            self.listener = listener
-        }
-        guard let listener = self.listener else {
-            return
-        }
+    static let shared = RefreshHandler()
 
-        // launch SideStore if it's not running
-        if (sideStorePid <= 0 || getpgid(sideStorePid) <= 0) && launchContinuation == nil {
-            let lcHome = String(cString:getenv("LC_HOME_PATH"))
-            let sideStoreHomeURL = URL(fileURLWithPath: lcHome).appendingPathComponent("Documents/SideStore")
-            let bookmarkData = bookmarkForURL(sideStoreHomeURL)!
+    // XPC and extension callbacks arrive on different queues. Keep state on
+    // the main queue and clear each continuation before delivering its result.
+    private var completion: CheckedContinuation<Void, Error>?
+    private var launchContinuation: CheckedContinuation<Void, Error>?
+    private var progress: Progress?
+    private var listener: NSXPCListener?
+    private var sideStorePid: Int32 = 0
+    private var client: RefreshClient?
+    private var ext: NSExtension?
+    private var didLaunch = false
+
+    private func failure(_ message: String) -> NSError {
+        NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    @MainActor
+    private func interrupt(_ message: String) {
+        let launch = launchContinuation
+        let refresh = completion
+        launchContinuation = nil
+        completion = nil
+        client = nil
+        sideStorePid = 0
+        didLaunch = false
+        ext = nil
+        launch?.resume(throwing: failure(message))
+        refresh?.resume(throwing: failure(message))
+    }
+
+    @MainActor
+    func startRefresh(identifier: String, mangledName: String, intentProgress: Progress) async throws {
+        if progress != nil {
+            if completion != nil && (sideStorePid <= 0 || getpgid(sideStorePid) <= 0) {
+                interrupt("Built-in SideStore quit unexpectedly")
+            }
+            throw failure("Another refresh task is in progress.")
+        }
+        progress = intentProgress
+        defer { progress = nil }
+        try Task.checkCancellation()
+
+        if listener == nil { listener = startAnonymousListener(self) }
+        guard let listener else { throw failure("Unable to start the SideStore refresh listener.") }
+
+        if sideStorePid <= 0 || getpgid(sideStorePid) <= 0 {
+            guard let home = getenv("LC_HOME_PATH") else { throw failure("LiveContainer home is unavailable.") }
+            let sideStoreHomeURL = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Documents/SideStore")
+            guard let bookmarkData = bookmarkForURL(sideStoreHomeURL) else {
+                throw failure("Unable to access the built-in SideStore folder.")
+            }
 
             // start LiveProcess
             let extensionItem = NSExtensionItem()
@@ -126,62 +143,75 @@ class RefreshHandler: NSObject, RefreshServer {
                 NSLog("Failed to start extension \(error)")
                 throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to start extension \(error). To use the Refresh All Apps shortcut, reinstall LiveContainer+SideStore with LiveProcess installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use Impactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension."])
             }
-            guard let ext else {
-                return
-            }
+            guard let ext else { throw failure("Unable to start LiveProcess.") }
             self.ext = ext
-            
-            ext.setRequestInterruptionBlock { uuid in
-                self.c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
-                self.c = nil
-                self.sideStorePid = 0
-                self.launchContinuation = nil
+            didLaunch = false
+            client = nil
+
+            ext.setRequestInterruptionBlock { [weak self, weak ext] _ in
+                DispatchQueue.main.async {
+                    guard let self, let ext, self.ext === ext else { return }
+                    self.interrupt("Built-in SideStore quit unexpectedly")
+                }
             }
-            
+
             let uuid = await ext.beginRequest(withInputItems: [extensionItem])
+            guard self.ext === ext else { throw failure("Built-in SideStore quit during launch.") }
             sideStorePid = ext.pid(forRequestIdentifier: uuid)
-            
-            try await withUnsafeThrowingContinuation { c in
-                self.launchContinuation = c
-                DispatchQueue.main.asyncAfter(deadline: .now() + 300) {
-                    if let c = self.launchContinuation {
-                        c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore failed to start in reasonable time"]))
-                        self.launchContinuation = nil
+
+            // finishedLaunching may have run while beginRequest was suspended.
+            if !didLaunch {
+                try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+                    self.launchContinuation = waiter
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self, weak ext] in
+                        guard let self, let ext, self.ext === ext, self.launchContinuation != nil else { return }
+                        self.interrupt("Built-in SideStore timed out during launch.")
                         ext._kill(9)
                     }
                 }
             }
         }
-        self.client?.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
-        
-        try await withUnsafeThrowingContinuation { c in
-            self.c = c
+
+        try Task.checkCancellation()
+        guard let client else { throw failure("Unable to connect to built-in SideStore.") }
+        try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+            self.completion = waiter
+            client.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
         }
-        
     }
-    
+
     func updateProgress(_ value: Double) {
-        progress?.completedUnitCount = Int64(value*100)
-    }
-    
-    func finish(_ error: String?) {
-        if let error {
-            c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
-            c = nil
-        } else {
-            c?.resume()
-            c = nil
+        guard value.isFinite else { return }
+        DispatchQueue.main.async {
+            self.progress?.completedUnitCount = Int64(max(0, min(1, value)) * 100)
         }
     }
-    
+
+    func finish(_ error: String?) {
+        DispatchQueue.main.async {
+            let waiter = self.completion
+            self.completion = nil
+            if let error {
+                waiter?.resume(throwing: self.failure(error))
+            } else {
+                waiter?.resume()
+            }
+        }
+    }
+
     func onConnection(_ connection: NSXPCConnection!) {
         connection.remoteObjectInterface = NSXPCInterface(with: RefreshClient.self)
-        client = connection.remoteObjectProxy as? RefreshClient
+        let proxy = connection.remoteObjectProxy as? RefreshClient
+        DispatchQueue.main.async { self.client = proxy }
     }
-    
+
     func finishedLaunching() {
-        launchContinuation?.resume()
-        launchContinuation = nil
+        DispatchQueue.main.async {
+            self.didLaunch = true
+            let waiter = self.launchContinuation
+            self.launchContinuation = nil
+            waiter?.resume()
+        }
     }
 
     func add(_ request: UNNotificationRequest) {

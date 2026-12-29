@@ -51,3 +51,36 @@ and bundle ID to install the combined IPA over the existing app. Verify that
 the previous containers are visible. Try one sign-in with normal two-factor
 authentication, then a refresh. Stop on failure and record only the error code
 and step. Keep passwords, codes, pairing files and tokens private.
+
+## Build 3.8.20
+
+The pinned dependencies, signing settings and application identity remain unchanged.
+The workflow applies two more local patches after the 3.8.19 request fields.
+
+- Both refresh modes use the target bundle ID for the main profile. Cellular
+  batches save dates per completed app, map extension IDs and publish widgets
+  once. A failed install or save still requests the data restoration shortcut.
+  This addresses [SideStore issue 1850](https://github.com/SideStore/SideStore/issues/1850).
+- Certificate selection checks the requested serial, and import can complete a
+  public certificate with a signing key. Key sorting performs one lookup per
+  item. See SideStore commits [a6cb0e7](https://github.com/SideStore/SideStore/commit/a6cb0e7b5cbe8ab5feef2a357dc9a6bdd6ad5aa0)
+  and [3078460](https://github.com/SideStore/SideStore/commit/3078460a031bef3e5824c55e72ad83b0e7497bd8).
+- SideSign distinguishes rate limits and service failures and keeps malformed
+  sign-in responses out of diagnostics. A provisioned v3 request stays on v3.
+  Cancellation stops server failover. No automatic Apple sign-in retries or
+  server list changes were added.
+- The Shortcuts bridge waits for a single launch and registers the reply before
+  requesting refresh. An interruption releases the waiting caller. The combined
+  app includes selected fixes from LiveContainer commits
+  [89cc569](https://github.com/LiveContainer/LiveContainer/commit/89cc5693a8160371a35b0f2f996709027199f42c),
+  [8db9124](https://github.com/LiveContainer/LiveContainer/commit/8db91242de6e8aba139bbb97dcd897dc7ea6294b)
+  and [213be7e](https://github.com/LiveContainer/LiveContainer/commit/213be7e8796fc9e8fc89e0f79ecf14dd0ac71206)
+  for opening SideStore, hidden app taps and JIT-less diagnostics.
+
+The workflow runs the Swift methods against in-memory fixtures, checks both
+archives for the update and requires the LiveProcess extension in the combined
+IPA. Test Shortcuts, app and extension dates, cellular restoration and container
+retention on an actual device. Back up first and preserve the existing signing
+identity and extensions. Stay signed in if an account is working. Check the
+[ongoing login issue](https://github.com/SideStore/SideStore/issues/1882) before
+attempting a new login. No account recovery or service availability is guaranteed.
