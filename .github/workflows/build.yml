@@ -42,12 +42,15 @@ jobs:
           test "$(git -C Dependencies/PatchedSideStore/Dependencies/SideSign rev-parse HEAD)" = 752d1ef602aa792a432ffa1e71646dc1ecf7363c
           xcodebuild -version
 
-      - name: Apply and test the SideSign client identity patch offline
+      - name: Apply and test the pinned SideSign and SideStore fixes offline
         shell: bash
         run: |
           set -euo pipefail
           sidesign=Dependencies/PatchedSideStore/Dependencies/SideSign
           git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-client-identity.patch"
+          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-server-errors.patch"
+          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-refresh-certificates.patch"
+          python3 .github/test_refresh.py
           python3 .github/test_sidesign_request.py "$sidesign/Sources/DeveloperPortal/Authentication.swift"
 
       - name: Run production Swift regression harness
