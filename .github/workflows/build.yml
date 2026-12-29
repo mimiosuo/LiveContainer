@@ -51,6 +51,8 @@ jobs:
           git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-server-errors.patch"
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-refresh-certificates.patch"
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-startup-health.patch"
+          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-catalog.patch"
+          python3 .github/test_catalog.py
           python3 .github/test_refresh.py
           python3 .github/test_resilience.py
           python3 .github/test_sidesign_request.py "$sidesign/Sources/DeveloperPortal/Authentication.swift"

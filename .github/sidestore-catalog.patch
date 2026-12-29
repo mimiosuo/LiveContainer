@@ -1,0 +1,595 @@
+diff --git a/AltStore/Settings/AnisetteServerList.swift b/AltStore/Settings/AnisetteServerList.swift
+index b9148a8..afcf557 100644
+--- a/AltStore/Settings/AnisetteServerList.swift
++++ b/AltStore/Settings/AnisetteServerList.swift
+@@ -51,6 +51,7 @@ final class AnisetteViewModel: ObservableObject {
+     @Published var isLoading: Bool = false
+     @Published var errorMessage: String? = nil
+     @Published var isNoInternet: Bool = false
++    private var fetchID = UUID()
+
+     var hasHiddenItems: Bool {
+         items.contains(where: \.isHidden)
+@@ -68,34 +69,41 @@ final class AnisetteViewModel: ObservableObject {
+         Task { @MainActor in
+             self.isOfflineMode = await AnisetteServersManager.shared.isOfflineMode
+             self.importedFileName = await AnisetteServersManager.shared.importedFileName
+-            if self.isOfflineMode || self.source == AnisetteViewModel.defaultSource {
+-                self.items = await AnisetteServersManager.shared.loadLocalServers()
+-            }
++            let saved = await AnisetteServersManager.shared.loadLocalServers()
++            if self.items.isEmpty { self.items = saved }
+         }
+     }
+
+     @MainActor
+     @discardableResult
+     func fetchServers(forceRemote: Bool = false) async -> Result<[AnisetteServerItem], Error> {
++        let requestID = UUID()
++        let requestedSource = source
++        fetchID = requestID
+         isLoading = true
+-        defer { isLoading = false }
++        defer { if fetchID == requestID { isLoading = false } }
+
+         let isOffline = await AnisetteServersManager.shared.isOfflineMode
+         let filename = await AnisetteServersManager.shared.importedFileName
++        guard fetchID == requestID, !Task.isCancelled else { return .failure(CancellationError()) }
+         self.isOfflineMode = isOffline
+         self.importedFileName = filename
+
+-        if isOffline && !forceRemote {
++        if isOffline {
+             let offline = await AnisetteServersManager.shared.loadLocalServers()
++            guard fetchID == requestID else { return .failure(CancellationError()) }
+             self.items = offline
++            self.isNoInternet = false
+             self.errorMessage = nil
+             return .success(offline)
+         }
+
+         do {
++            try Task.checkCancellation()
++            guard fetchID == requestID, source == requestedSource else { throw CancellationError() }
+             let merged = try await withThrowingTaskGroup(of: [AnisetteServerItem].self) { group in
+                 group.addTask {
+-                    return try await AnisetteServersManager.shared.syncWithRemote(sourceURLString: self.source, forceRemote: forceRemote)
++                    return try await AnisetteServersManager.shared.syncWithRemote(sourceURLString: requestedSource, forceRemote: forceRemote)
+                 }
+                 group.addTask {
+                     try await Task.sleep(nanoseconds: 5_000_000_000)
+@@ -107,31 +115,40 @@ final class AnisetteViewModel: ObservableObject {
+                 group.cancelAll()
+                 return result
+             }
++            try Task.checkCancellation()
++            guard fetchID == requestID, source == requestedSource else { throw CancellationError() }
+             self.errorMessage = nil
++            self.isNoInternet = false
+             self.items = merged
+-            debugLog("AnisetteViewModel: Server list sync completed for sourceURL: \(self.source)")
+             return .success(merged)
+         } catch {
+-            let isOnline = await AnisetteServersManager.shared.isPublicInternetAvailable()
+-            let msg: String
+-            if !isOnline {
+-                msg = "No Internet Connection. Please check your Wi-Fi or cellular network."
+-            } else if let urlErr = error as? URLError, urlErr.code == .timedOut {
+-                msg = "Connection timed out (5s limit) while reaching '\(self.source)'."
++            // Derive the error from this request. A second connectivity probe
++            // would delay the UI and can mistake a blocked probe for an outage.
++            let code = (error as? URLError)?.code
++            guard !Task.isCancelled, !(error is CancellationError), code != .cancelled else {
++                return .failure(error)
++            }
++            let saved = await AnisetteServersManager.shared.loadLocalServers()
++            guard fetchID == requestID, source == requestedSource else { return .failure(error) }
++            self.items = saved
++            self.isNoInternet = code == .notConnectedToInternet || code == .dataNotAllowed
++            if isNoInternet {
++                self.errorMessage = "The network is unavailable. Check your connection."
++            } else if code == .timedOut {
++                self.errorMessage = "The server list request timed out."
++            } else if code == .resourceUnavailable {
++                self.errorMessage = "A server list update is already running."
+             } else {
+-                msg = "Failed to fetch catalog from '\(self.source)': \(error.localizedDescription)"
++                self.errorMessage = "Could not update the server list. " + error.localizedDescription
+             }
+-
+-            self.isNoInternet = !isOnline
+-            self.errorMessage = msg
+-            self.items = []
+-            debugLog("[AnisetteViewModel] Server list sync Failed for URL '\(self.source)' | Internet Online: \(isOnline) | Error: \(error)")
+             return .failure(error)
+         }
+     }
+
+     @MainActor
+     func importData(_ data: Data, filename: String) async {
++        fetchID = UUID()
++        isNoInternet = false
+         isLoading = true
+         errorMessage = nil
+         defer { isLoading = false }
+@@ -163,6 +180,8 @@ final class AnisetteViewModel: ObservableObject {
+
+     @MainActor
+     func resetToOriginalState() async {
++        fetchID = UUID()
++        isNoInternet = false
+         isLoading = true
+         errorMessage = nil
+         defer { isLoading = false }
+@@ -179,6 +198,8 @@ final class AnisetteViewModel: ObservableObject {
+
+     @MainActor
+     func clearImportedFile() async {
++        fetchID = UUID()
++        isNoInternet = false
+         await AnisetteServersManager.shared.clearOfflineFileMode()
+         self.isOfflineMode = false
+         self.importedFileName = nil
+@@ -266,7 +287,20 @@ struct AnisetteServersView: View {
+         List {
+             // Section 1: Server Selection
+             Section {
+-                if viewModel.items.isEmpty || viewModel.errorMessage != nil {
++                if !viewModel.items.isEmpty, let message = viewModel.errorMessage {
++                    VStack(alignment: .leading, spacing: 5) {
++                        Label("Using saved servers", systemImage: "exclamationmark.triangle")
++                            .font(.subheadline.weight(.semibold))
++                        Text(message).font(.footnote).foregroundColor(.secondary)
++                        if !viewModel.isOfflineMode {
++                            SwiftUI.Button("Retry") {
++                                Task { await viewModel.fetchServers(forceRemote: true) }
++                            }
++                            .disabled(viewModel.isLoading)
++                        }
++                    }
++                }
++                if viewModel.items.isEmpty {
+                     if viewModel.items.isEmpty && viewModel.errorMessage == nil && viewModel.isLoading {
+                         VStack(spacing: 12) {
+                             Spacer()
+diff --git a/SideStore/Core/Anisette/AnisetteServersManager.swift b/SideStore/Core/Anisette/AnisetteServersManager.swift
+index 5b51259..a42d917 100644
+--- a/SideStore/Core/Anisette/AnisetteServersManager.swift
++++ b/SideStore/Core/Anisette/AnisetteServersManager.swift
+@@ -21,12 +21,96 @@ public struct AnisetteServerItem: Codable, Identifiable, Hashable {
+     }
+ }
+
++// A catalog response is only useful if it can safely replace the current list.
++// A JSON error object can decode as an empty AnisetteServerData.
++enum ServerCatalogPolicy {
++    private struct Container: Decodable { let servers: [Server] }
++
++    static func validURL(_ address: String) -> URL? {
++        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
++              ["https", "http"].contains(scheme), let host = url.host, !host.isEmpty else { return nil }
++        return url
++    }
++
++    static func decode(_ data: Data) throws -> [Server] {
++        let invalid = NSError(domain: "AnisetteServersManager", code: -1, userInfo: [
++            NSLocalizedDescriptionKey: "The server list was empty or invalid. Your saved list was not changed."
++        ])
++        let decoder = JSONDecoder()
++        guard let servers = (try? decoder.decode(Container.self, from: data).servers)
++                ?? (try? decoder.decode([Server].self, from: data)), !servers.isEmpty else { throw invalid }
++        var seen = Set<String>()
++        var unique: [Server] = []
++        for server in servers {
++            let address = server.address.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard validURL(address) != nil else { throw invalid }
++            if seen.insert(address).inserted {
++                unique.append(Server(name: server.name, address: address))
++            }
++        }
++        return unique
++    }
++
++    static func merge(local: [AnisetteServerItem], remote: [Server]) -> [AnisetteServerItem] {
++        var remaining = Dictionary(remote.map { ($0.address, $0.name) }, uniquingKeysWith: { first, _ in first })
++        let hidden = Set(local.filter(\.isHidden).map(\.address))
++        var result: [AnisetteServerItem] = []
++        for item in local {
++            guard let name = remaining.removeValue(forKey: item.address) else { continue }
++            result.append(AnisetteServerItem(name: name, address: item.address, isHidden: hidden.contains(item.address)))
++        }
++        for item in remote where remaining.removeValue(forKey: item.address) != nil {
++            result.append(AnisetteServerItem(name: item.name, address: item.address))
++        }
++        return result
++    }
++
++    static func cachedItems(_ data: Data) -> [AnisetteServerItem]? {
++        struct Item: Decodable {
++            let name: String
++            let address: String
++            let isHidden: Bool?
++        }
++        guard let rows = try? JSONDecoder().decode([Item].self, from: data) else { return nil }
++        var result: [AnisetteServerItem] = []
++        var indices: [String: Int] = [:]
++        for row in rows {
++            let address = row.address.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard validURL(address) != nil else { return nil }
++            if let index = indices[address] {
++                if row.isHidden == true { result[index].isHidden = true }
++            } else {
++                indices[address] = result.count
++                result.append(AnisetteServerItem(name: row.name, address: address, isHidden: row.isHidden ?? false))
++            }
++        }
++        return result
++    }
++
++    static func due(now: TimeInterval, last: TimeInterval, success: Bool) -> Bool {
++        // A manual refresh can still be requested immediately.
++        last <= 0 || last > now || now - last >= (success ? 86_400 : 900)
++    }
++}
++
+ public actor AnisetteServersManager {
+     public static let shared = AnisetteServersManager()
+     public static let defaultSource = AppConstants.Anisette.Servers.defaultSource
+
+     private var inMemoryServersCache: [AnisetteServerItem]?
+     private var isSyncing: Bool = false
++    private var catalogGeneration = 0
++    private var lastFetch: (source: String, date: Date)?
++
++    private var configuredSource: String {
++        let custom = UserDefaults.standard.menuAnisetteList
++        return custom.isEmpty ? Self.defaultSource : custom
++    }
++
++    private func invalidatePendingFetch() {
++        catalogGeneration &+= 1
++        lastFetch = nil
++    }
+
+     private let userFacingFileURL: URL = {
+         let docs = FileManager.default.documentsDirectory
+@@ -60,37 +144,19 @@ public actor AnisetteServersManager {
+             return cached
+         }
+
+-        let fileManager = FileManager.default
+-
+-        // If user-facing file was deleted by user, restore from private internal mirror backup
+-        if !fileManager.fileExists(atPath: userFacingFileURL.path) && fileManager.fileExists(atPath: privateBackupFileURL.path) {
+-            try? fileManager.copyItem(at: privateBackupFileURL, to: userFacingFileURL)
+-            debugLog("[AnisetteServersManager] User-facing file was missing. Successfully restored from private mirror backup.")
+-        }
+-
+-        let targetURL = fileManager.fileExists(atPath: userFacingFileURL.path) ? userFacingFileURL : privateBackupFileURL
+-
+-        guard fileManager.fileExists(atPath: targetURL.path),
+-              let data = try? Data(contentsOf: targetURL) else {
+-            return []
+-        }
+-
+-        let decoder = Foundation.JSONDecoder()
+-        var items: [AnisetteServerItem] = []
+-
+-        if let decoded = try? decoder.decode([AnisetteServerItem].self, from: data) {
+-            items = decoded
+-        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+-            for dict in json {
+-                if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                    let isHidden = dict["isHidden"] as? Bool ?? false
+-                    items.append(AnisetteServerItem(name: name, address: address, isHidden: isHidden))
+-                }
++        // A damaged primary file must not shadow a readable private mirror.
++        // Leave malformed user files intact for review.
++        let fm = FileManager.default
++        for url in [userFacingFileURL, privateBackupFileURL] {
++            guard let data = try? Data(contentsOf: url),
++                  let items = ServerCatalogPolicy.cachedItems(data) else { continue }
++            if url == privateBackupFileURL, !fm.fileExists(atPath: userFacingFileURL.path) {
++                try? fm.copyItem(at: privateBackupFileURL, to: userFacingFileURL)
+             }
++            inMemoryServersCache = items
++            return items
+         }
+-
+-        inMemoryServersCache = items
+-        return items
++        return []
+     }
+
+     public func saveLocalServers(_ items: [AnisetteServerItem]) {
+@@ -145,34 +211,12 @@ public actor AnisetteServersManager {
+     }
+
+     public func importFromData(data: Data, filename: String) throws -> [AnisetteServerItem] {
+-        var parsedServers: [Server] = []
+-
+-        let decoder = Foundation.JSONDecoder()
+-        if let serversObj = try? decoder.decode(AnisetteServerData.self, from: data) {
+-            parsedServers = serversObj.servers
+-        } else if let serversArray = try? decoder.decode([Server].self, from: data) {
+-            parsedServers = serversArray
+-        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+-            for dict in json {
+-                if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                    parsedServers.append(Server(name: name, address: address))
+-                }
+-            }
+-        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                  let list = json["servers"] as? [[String: Any]] {
+-            for dict in list {
+-                if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                    parsedServers.append(Server(name: name, address: address))
+-                }
+-            }
+-        } else {
+-            throw NSError(domain: "AnisetteServersManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON format in imported file."])
+-        }
+-
++        let parsedServers = try ServerCatalogPolicy.decode(data)
++        // Do not change the active list if the reset copy cannot be written.
++        try data.write(to: rawImportedBackupFileURL, options: .atomic)
++        invalidatePendingFetch()
+         let importedItems = parsedServers.map { AnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+         saveLocalServers(importedItems)
+-        // Save raw imported file backup for Reset feature
+-        try? data.write(to: rawImportedBackupFileURL, options: .atomic)
+         self.isOfflineMode = true
+         self.importedFileName = filename
+         return importedItems
+@@ -184,26 +228,7 @@ public actor AnisetteServersManager {
+         if unmodified, isOfflineMode,
+            FileManager.default.fileExists(atPath: rawImportedBackupFileURL.path),
+            let data = try? Data(contentsOf: rawImportedBackupFileURL) {
+-            let decoder = Foundation.JSONDecoder()
+-            var parsedServers: [Server] = []
+-            if let serversObj = try? decoder.decode(AnisetteServerData.self, from: data) {
+-                parsedServers = serversObj.servers
+-            } else if let serversArray = try? decoder.decode([Server].self, from: data) {
+-                parsedServers = serversArray
+-            } else if let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+-                for dict in json {
+-                    if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                        parsedServers.append(Server(name: name, address: address))
+-                    }
+-                }
+-            } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                      let list = json["servers"] as? [[String: Any]] {
+-                for dict in list {
+-                    if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                        parsedServers.append(Server(name: name, address: address))
+-                    }
+-                }
+-            }
++            guard let parsedServers = try? ServerCatalogPolicy.decode(data) else { return nil }
+             itemsToExport = parsedServers.map { AnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+         } else {
+             itemsToExport = loadLocalServers().filter { !$0.isHidden }
+@@ -225,35 +250,21 @@ public actor AnisetteServersManager {
+                 throw NSError(domain: "AnisetteServersManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "No raw imported backup found to reset."])
+             }
+
+-            let decoder = Foundation.JSONDecoder()
+-            var parsedServers: [Server] = []
+-
+-            if let serversObj = try? decoder.decode(AnisetteServerData.self, from: data) {
+-                parsedServers = serversObj.servers
+-            } else if let serversArray = try? decoder.decode([Server].self, from: data) {
+-                parsedServers = serversArray
+-            } else if let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+-                for dict in json {
+-                    if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                        parsedServers.append(Server(name: name, address: address))
+-                    }
+-                }
+-            } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                      let list = json["servers"] as? [[String: Any]] {
+-                for dict in list {
+-                    if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                        parsedServers.append(Server(name: name, address: address))
+-                    }
+-                }
+-            }
+-
++            let parsedServers = try ServerCatalogPolicy.decode(data)
++            invalidatePendingFetch()
+             let rawItems = parsedServers.map { AnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+             saveLocalServers(rawItems)
+             return rawItems
+         } else {
+-            inMemoryServersCache = nil
+-            let sourceURL = UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList
++            invalidatePendingFetch()
++            let generation = catalogGeneration
++            let sourceURL = configuredSource
+             let remoteServers = try await fetchRemoteServers(serverSource: sourceURL)
++            try Task.checkCancellation()
++            guard generation == catalogGeneration, !isOfflineMode, configuredSource == sourceURL else {
++                throw CancellationError()
++            }
++            lastFetch = (sourceURL, Date())
+             let rawItems = remoteServers.map { AnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+             saveLocalServers(rawItems)
+             return rawItems
+@@ -261,6 +272,7 @@ public actor AnisetteServersManager {
+     }
+
+     public func clearOfflineFileMode() {
++        invalidatePendingFetch()
+         self.isOfflineMode = false
+         self.importedFileName = nil
+         try? FileManager.default.removeItem(at: rawImportedBackupFileURL)
+@@ -270,47 +282,21 @@ public actor AnisetteServersManager {
+     // MARK: - Remote Fetching & Public Internet Check
+
+     func fetchRemoteServers(serverSource: String) async throws -> [Server] {
+-        var aniServers: [Server] = []
+-
+-        guard let url = URL(string: serverSource) else {
+-            return aniServers
+-        }
+-
++        guard let url = ServerCatalogPolicy.validURL(serverSource) else { throw URLError(.badURL) }
+         var request = URLRequest(url: url)
+         request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.timeoutInterval = 5
++        try Task.checkCancellation()
+
+         let (data, response) = try await URLSession.shared.data(for: request)
+
+         guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
+             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+-            let statusName = HTTPURLResponse.localizedString(forStatusCode: statusCode).capitalized
+-            debugLog("[AnisetteServersManager] Remote fetch failed for URL '\(serverSource)' | Status: HTTP \(statusCode) (\(statusName))")
+             throw NSError(domain: "AnisetteServersManager", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Request failed with HTTP status \(statusCode)."])
+         }
+
+-        let decoder = Foundation.JSONDecoder()
+-        if let serversObj = try? decoder.decode(AnisetteServerData.self, from: data) {
+-            aniServers.append(contentsOf: serversObj.servers)
+-        } else if let serversArray = try? decoder.decode([Server].self, from: data) {
+-            aniServers.append(contentsOf: serversArray)
+-        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+-            for dict in json {
+-                if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                    aniServers.append(Server(name: name, address: address))
+-                }
+-            }
+-        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                  let list = json["servers"] as? [[String: Any]] {
+-            for dict in list {
+-                if let name = dict["name"] as? String, let address = dict["address"] as? String {
+-                    aniServers.append(Server(name: name, address: address))
+-                }
+-            }
+-        } else {
+-            throw NSError(domain: "AnisetteServersManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid JSON format returned from '\(serverSource)'."])
+-        }
+-
+-        return aniServers
++        try Task.checkCancellation()
++        return try ServerCatalogPolicy.decode(data)
+     }
+
+     public func isPublicInternetAvailable() async -> Bool {
+@@ -333,68 +319,56 @@ public actor AnisetteServersManager {
+
+     @discardableResult
+     public func syncWithRemote(sourceURLString: String? = nil, forceRemote: Bool = false) async throws -> [AnisetteServerItem] {
+-        if isOfflineMode && !forceRemote {
+-            debugLog("[AnisetteServersManager] Background remote sync skipped because user is in Offline File Mode.")
++        try Task.checkCancellation()
++        // Pull-to-refresh must not replace an imported offline catalog.
++        if isOfflineMode { return loadLocalServers() }
++        let source = sourceURLString ?? configuredSource
++        if !forceRemote, let recent = lastFetch,
++           recent.source == source, (0..<300).contains(Date().timeIntervalSince(recent.date)) {
+             return loadLocalServers()
+         }
+-
+         guard !isSyncing else {
+-            debugLog("[AnisetteServersManager] Sync request ignored (sync operation is already in progress)")
+-            return loadLocalServers()
++            // A skipped operation must never be recorded as a daily success.
++            throw URLError(.resourceUnavailable)
+         }
+         isSyncing = true
+         defer { isSyncing = false }
+
+-        let sourceURL = sourceURLString ?? (UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList)
+-
+-        let remoteServers = try await fetchRemoteServers(serverSource: sourceURL)
+-        let localItems = loadLocalServers()
+-
+-        var mergedItems: [AnisetteServerItem] = []
+-        var remainingRemote = remoteServers
+-
+-        // 1. Preserve local user preferences (ordering and hidden status) for existing servers
+-        for local in localItems {
+-            if let remoteIndex = remainingRemote.firstIndex(where: { $0.address == local.address }) {
+-                let remote = remainingRemote.remove(at: remoteIndex)
+-                var updated = local
+-                updated.name = remote.name
+-                mergedItems.append(updated)
+-            }
+-        }
+-
+-        // 2. Append newly added remote servers
+-        for newRemote in remainingRemote {
+-            mergedItems.append(AnisetteServerItem(name: newRemote.name, address: newRemote.address, isHidden: false))
++        let generation = catalogGeneration
++        let previousSource = configuredSource
++        let remote = try await fetchRemoteServers(serverSource: source)
++        try Task.checkCancellation()
++        guard generation == catalogGeneration, !isOfflineMode, previousSource == configuredSource else {
++            throw CancellationError()
+         }
+
+-        saveLocalServers(mergedItems)
+-        return mergedItems
++        let local = loadLocalServers()
++        let merged = ServerCatalogPolicy.merge(local: local, remote: remote)
++        if merged != local { saveLocalServers(merged) }
++        lastFetch = (source, Date())
++        return merged
+     }
+
+     // MARK: - Triggered Syncs
+
+-    /// Kicks off background sync on app boot if > 24 hours ago OR if previous sync failed/interrupted
++    /// Retry after 15 minutes on failure. A successful sync lasts one day.
+     public func performDailySyncIfNeeded() async {
+-        if isOfflineMode {
+-            return
+-        }
++        guard !isOfflineMode, !isSyncing, !Task.isCancelled else { return }
+
+         let lastSyncTime = lastDailySyncTimestamp
+         let lastSuccess = lastDailySyncWasSuccessful
+         let now = Date().timeIntervalSince1970
+
+-        let twentyFourHours: TimeInterval = 24 * 60 * 60
+-
+-        if !lastSuccess || (now - lastSyncTime >= twentyFourHours) {
++        if ServerCatalogPolicy.due(now: now, last: lastSyncTime, success: lastSuccess) {
++            lastDailySyncTimestamp = now
++            lastDailySyncWasSuccessful = false
+             do {
+                 try await syncWithRemote()
+-                lastDailySyncTimestamp = now
+                 lastDailySyncWasSuccessful = true
+                 debugLog("[AnisetteServersManager] Daily boot sync completed successfully")
+             } catch {
+                 lastDailySyncWasSuccessful = false
+-                debugLog("[AnisetteServersManager] Daily boot sync failed for URL '\(UserDefaults.standard.menuAnisetteList)': \(error.localizedDescription)")
++                debugLog("[AnisetteServersManager] Daily sync did not update the saved list.")
+             }
+         }
+     }
+@@ -411,11 +385,11 @@ public actor AnisetteServersManager {
+             return
+         }
+
+-        let lastFailureTime = lastFailureSyncTimestamp
++        let lastFailureTime = max(lastFailureSyncTimestamp, lastDailySyncTimestamp)
+         let now = Date().timeIntervalSince1970
+         let fifteenMinutes: TimeInterval = 15 * 60
+
+-        guard (now - lastFailureTime >= fifteenMinutes) else {
++        guard !Task.isCancelled, (lastFailureTime > now || now - lastFailureTime >= fifteenMinutes) else {
+             debugLog("[AnisetteServersManager] Failure-triggered sync skipped (rate limited to once per 15 mins)")
+             return
+         }
+@@ -425,7 +399,7 @@ public actor AnisetteServersManager {
+             try await syncWithRemote()
+             debugLog("[AnisetteServersManager] Failure-triggered background sync completed")
+         } catch {
+-            debugLog("[AnisetteServersManager] Failure-triggered background sync failed for URL '\(UserDefaults.standard.menuAnisetteList)': \(error.localizedDescription)")
++            debugLog("[AnisetteServersManager] Background sync did not update the saved list.")
+         }
+     }
+ }
