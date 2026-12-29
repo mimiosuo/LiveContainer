@@ -1,0 +1,412 @@
+diff --git a/AltStore/Authentication/AuthenticationViewController.swift b/AltStore/Authentication/AuthenticationViewController.swift
+index ed4ee3f..361fd41 100644
+--- a/AltStore/Authentication/AuthenticationViewController.swift
++++ b/AltStore/Authentication/AuthenticationViewController.swift
+@@ -16,6 +16,13 @@ final class AuthenticationViewController: UIViewController
+     var completionHandler: (((ALTAccount, ALTAppleAPISession, String)?) -> Void)?
+     
+     private weak var toastView: ToastView?
++    private var submitting = false
++
++    private func allowAnotherSubmission() {
++        submitting = false
++        signInButton.isIndicatingActivity = false
++        update()
++    }
+     
+     @IBOutlet private var appleIDTextField: UITextField!
+     @IBOutlet private var passwordTextField: UITextField!
+@@ -131,7 +138,7 @@ private extension AuthenticationViewController
+ {
+     func update()
+     {
+-        if let _ = self.validate()
++        if !self.submitting, self.validate() != nil
+         {
+             self.signInButton.isEnabled = true
+             self.signInButton.alpha = 1.0
+@@ -147,7 +154,7 @@ private extension AuthenticationViewController
+     {
+         guard
+             let emailAddress = self.appleIDTextField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !emailAddress.isEmpty,
+-            let password = self.passwordTextField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !password.isEmpty
++            let password = self.passwordTextField.text, !password.isEmpty
+         else { return nil }
+         
+         return (emailAddress, password)
+@@ -158,30 +165,33 @@ private extension AuthenticationViewController
+ {
+     @IBAction func authenticate()
+     {
+-        guard let (emailAddress, password) = self.validate() else { return }
++        guard !submitting, let authenticationHandler,
++              let (emailAddress, password) = self.validate() else { return }
++        submitting = true
++        update()
+         
+         self.appleIDTextField.resignFirstResponder()
+         self.passwordTextField.resignFirstResponder()
+         
+         self.signInButton.isIndicatingActivity = true
+         
+-        self.authenticationHandler?(emailAddress, password) { (result) in
++        authenticationHandler(emailAddress, password) { (result) in
+             switch result
+             {
+             case .failure(DeveloperPortalError.userCancelled):
+                 debugLog("AuthenticationViewController: Two-factor authentication cancelled by user.")
+                 DispatchQueue.main.async {
+-                    self.signInButton.isIndicatingActivity = false
++                    self.allowAnotherSubmission()
+                 }
+
+             case .failure(DeveloperPortalError.accountRepairRequired):
+                 debugLog("AuthenticationViewController: Account repair cancelled by user.")
+                 DispatchQueue.main.async {
+-                    self.signInButton.isIndicatingActivity = false
++                    self.allowAnotherSubmission()
+                 }
+
+             case .failure(let error as NSError):
+-                debugLog("AuthenticationViewController: Authentication failed with error: \(error)")
++                debugLog("AuthenticationViewController: Sign-in failed.")
+                 DispatchQueue.main.async {
+                     let error = error.withLocalizedTitle(NSLocalizedString("Failed to Sign In", comment: ""))
+                     let toastView = ToastView(error: error)
+@@ -191,7 +201,7 @@ private extension AuthenticationViewController
+                     toastView.detailTextLabel.textColor = .altPrimary
+                     self.toastView = toastView
+                     
+-                    self.signInButton.isIndicatingActivity = false
++                    self.allowAnotherSubmission()
+                 }
+                 
+             case .success((let account, let session)):
+@@ -202,6 +212,7 @@ private extension AuthenticationViewController
+                         self.signInButton.setTitle(title, for: .normal)
+                         self.signInButton.setImage(image, for: .normal)
+                         self.signInButton.isIndicatingActivity = false
++                        self.signInButton.isEnabled = false
+                         self.signInButton.layoutIfNeeded()
+                     }
+                 }
+@@ -216,9 +227,12 @@ private extension AuthenticationViewController
+     
+     @IBAction func cancel(_ sender: UIBarButtonItem)
+     {
+-        self.dismiss(animated: true) { [weak self] in
+-            self?.completionHandler?(nil)
+-        }
++        // The flow owns dismissal. Notify it before a late network response can arrive.
++        guard sender.isEnabled else { return }
++        sender.isEnabled = false
++        let completion = self.completionHandler
++        self.completionHandler = nil
++        if let completion { completion(nil) } else { dismiss(animated: true) }
+     }
+ }
+
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index c426783..78ea474 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -11,7 +11,28 @@ import Foundation
+ import SideSign
+ import CoreData
+
++// Do not coalesce logins. A second presenter must never inherit the first account.
++private final class InteractiveSignInGate: @unchecked Sendable {
++    private let lock = NSLock()
++    private var active = false
++
++    func begin() -> Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        guard !active else { return false }
++        active = true
++        return true
++    }
++
++    func end() {
++        lock.lock()
++        defer { lock.unlock() }
++        active = false
++    }
++}
++
+ public final class AuthManager: @unchecked Sendable {
++    private let interactiveSignIn = InteractiveSignInGate()
+     public static let shared = AuthManager()
+     
+     private var portalProxy: DeveloperPortalProxyWithAuth {
+@@ -145,6 +166,11 @@ public final class AuthManager: @unchecked Sendable {
+         skipResign: Bool = false,
+         skipHowTos: Bool = false
+     ) async throws -> SignInResult {
++        guard interactiveSignIn.begin() else {
++            throw OperationError.invalidParameters("An Apple sign-in is already in progress.")
++        }
++        defer { interactiveSignIn.end() }
++        try Task.checkCancellation()
+         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let signInFlowHandler = SignInFlowHandler(presentingViewController: presentingViewController)
+         let context = StandaloneOperationContext(
+diff --git a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+index 9412a17..818bde5 100644
+--- a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
++++ b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+@@ -121,7 +121,18 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+             let newPortalCertificate = try await DeveloperPortalProxy.shared.createCertificate(machineName: machineName, team: team)
+             debugLog("[CertificateProvisioningFlow] Successfully requested new portal certificate (Serial: \(newPortalCertificate.serialNumber)).")
+             
+-            let portalCertificates = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
++            // Creation already returned a certificate with its key. A second
++            // lookup enriches metadata. Never restart issuance just for that.
++            self.portalCertificates = nil
++            let portalCertificates: [ALTX509Certificate]
++            do {
++                portalCertificates = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
++            } catch {
++                // Leave the cache empty so CodeSignValidationFlow must fetch a
++                // current inventory. It must not validate against a stale list.
++                debugLog("[CertificateProvisioningFlow] Certificate issued. Metadata refresh failed.")
++                return newPortalCertificate
++            }
+             self.portalCertificates = portalCertificates
+
+             let finalCert: ALTCertificate
+diff --git a/SideStore/Core/Certificates/CertificateASN1Parser.swift b/SideStore/Core/Certificates/CertificateASN1Parser.swift
+index 439cab3..b7bec1a 100644
+--- a/SideStore/Core/Certificates/CertificateASN1Parser.swift
++++ b/SideStore/Core/Certificates/CertificateASN1Parser.swift
+@@ -61,32 +61,28 @@ public func getDERData(from pemOrDer: Data) -> Data? {
+ }
+
+ public func parseASN1TLV(_ data: Data, offset: inout Int) -> ASN1Item? {
+-    guard offset < data.count else { return nil }
+-    
+-    let tag = data[offset]
+-    offset += 1
+-    
+-    guard offset < data.count else { return nil }
+-    var length: Int = 0
+-    let lenByte = data[offset]
+-    offset += 1
+-    
+-    if lenByte & 0x80 == 0 {
+-        length = Int(lenByte)
+-    } else {
+-        let numBytes = Int(lenByte & 0x7F)
+-        guard offset + numBytes <= data.count else { return nil }
+-        for _ in 0..<numBytes {
+-            length = (length << 8) | Int(data[offset])
+-            offset += 1
++    // Offsets are relative to the input. A Foundation Data slice need not start at zero.
++    guard offset >= 0, offset <= data.count, data.count - offset >= 2 else { return nil }
++    var cursor = data.startIndex + offset
++    let tag = data[cursor]
++    let lenByte = data[cursor + 1]
++    cursor += 2
++    var length = Int(lenByte)
++    if lenByte & 0x80 != 0 {
++        let byteCount = Int(lenByte & 0x7F)
++        guard byteCount > 0, byteCount <= MemoryLayout<Int>.size,
++              byteCount <= data.endIndex - cursor else { return nil }
++        length = 0
++        for _ in 0..<byteCount {
++            guard length <= Int.max >> 8 else { return nil }
++            length = (length << 8) | Int(data[cursor])
++            cursor += 1
+         }
+     }
+-    
+-    guard offset + length <= data.count else { return nil }
+-    let valueData = data[offset..<offset+length]
+-    offset += length
+-    
+-    return ASN1Item(tag: tag, data: Data(valueData))
++    guard length <= data.endIndex - cursor else { return nil }
++    let end = cursor + length
++    offset = end - data.startIndex
++    return ASN1Item(tag: tag, data: Data(data[cursor..<end]))
+ }
+
+ public func getBriefInfo(for data: Data?) -> CertificateBriefInfo? {
+diff --git a/SideStore/Core/Certificates/OCSPValidator.swift b/SideStore/Core/Certificates/OCSPValidator.swift
+index 9d19df6..3693335 100644
+--- a/SideStore/Core/Certificates/OCSPValidator.swift
++++ b/SideStore/Core/Certificates/OCSPValidator.swift
+@@ -233,14 +233,16 @@ public struct OCSPValidator {
+     }
+     
+     private static func derInteger(_ data: Data) -> Data {
+-        var d = data
+-        while d.count > 1 && d[0] == 0 && (d[1] & 0x80) == 0 {
+-            d.removeFirst()
++        // Removing the first byte can leave a Data slice with a nonzero startIndex.
++        let magnitude = data.drop(while: { $0 == 0 })
++        var normalized = Data()
++        if let first = magnitude.first {
++            if first & 0x80 != 0 { normalized.append(0) }
++            normalized.append(contentsOf: magnitude)
++        } else if !data.isEmpty {
++            normalized.append(0)
+         }
+-        if d.count > 0 && (d[0] & 0x80) != 0 {
+-            d.insert(0x00, at: 0)
+-        }
+-        return derEncode(tag: 0x02, content: d)
++        return derEncode(tag: 0x02, content: normalized)
+     }
+     
+     private static func extractSubjectNameDER(from certDER: Data) -> Data? {
+diff --git a/SideStore/Core/Operations/StandaloneExecutionHandler.swift b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+index 345d057..8b3ffe1 100644
+--- a/SideStore/Core/Operations/StandaloneExecutionHandler.swift
++++ b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+@@ -25,6 +25,7 @@ enum RevokeDecision {
+ }
+
+ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisioningHandler, CodeSignValidationHandler {
++    func checkSignInActive(finishing: Bool) async throws
+     func credentials() async throws -> (String, String)
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 1ff9135..20dbc46 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -85,12 +85,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             self.setProgress(100)
+             return authResult
+         } catch {
+-            self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Cleaning up...")
+-            if !AuthManager.shared.hasStoredPassword &&
+-               !AuthManager.shared.hasStoredXcodeToken
+-            {
+-                await AuthManager.shared.signOut()
+-            }
++            // Dismissing a login is not a request to discard a saved certificate.
++            self.debugLog("[SignInOperation] Authentication ended before completion.")
+             try? await self.finalizeAuthentication(result: .failure(error))
+             throw error
+         }
+@@ -136,7 +132,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+                 self.requiresPostAuthFlow = true
+                 return (account, session)
+             } catch {
+-                self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
++                if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
++                try await handler.checkSignInActive(finishing: false)
++                self.debugLog("[SignInOperation] Waiting for a new user submission.")
+                 await handler.handleSignInResult(.failure(error))
+             }
+         }
+@@ -150,6 +148,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+         
+         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+
++        if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
++        try await handler.checkSignInActive(finishing: false)
+         let (account, session) = try await AuthManager.shared.signIn(
+             appleID: appleID,
+             password: password,
+@@ -163,6 +163,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             }
+         )
+         
++        if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
++        try await handler.checkSignInActive(finishing: true)
+         AuthManager.shared.adsid = session.dsid
+         AuthManager.shared.xcodeToken = session.authToken
+         AuthManager.shared.currentAppleID = appleID
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index c8d2ef0..f6f9d7c 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -13,6 +13,17 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     
+     private weak var presentingViewController: UIViewController?
+     private weak var presentedAuthVC: AuthenticationViewController?
++    private var signInCancelled = false
++
++    @MainActor
++    func checkSignInActive(finishing: Bool) async throws {
++        guard !signInCancelled else { throw OperationError.cancelled }
++        if finishing {
++            // This is the last cancellable point before committing account state.
++            presentedAuthVC?.navigationItem.leftBarButtonItem?.isEnabled = false
++            presentedAuthVC?.navigationItem.rightBarButtonItem?.isEnabled = false
++        }
++    }
+     
+     private var credentialsContinuation: CheckedContinuation<(String, String), Error>?
+     private var activeAuthCompletionHandler: ((Result<(ALTAccount, ALTAppleAPISession), Error>) -> Void)?
+@@ -42,6 +53,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     
+     @MainActor
+     func credentials() async throws -> (String, String) {
++        try await checkSignInActive(finishing: false)
+         guard let presentingViewController = self.presentingViewController else {
+             throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for credentials because presentingViewController is nil")
+         }
+@@ -61,17 +73,21 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+             
+             authVC.authenticationHandler = { [weak self] (appleID, password, completionHandler) in
+                 guard let self = self else { return }
+-                self.activeAuthCompletionHandler = completionHandler
+-                if let credsContinuation = self.credentialsContinuation {
+-                    self.credentialsContinuation = nil
+-                    credsContinuation.resume(returning: (appleID, password))
++                guard !self.signInCancelled, self.activeAuthCompletionHandler == nil,
++                      let credsContinuation = self.credentialsContinuation else {
++                    completionHandler(.failure(DeveloperPortalError.userCancelled))
++                    return
+                 }
++                self.activeAuthCompletionHandler = completionHandler
++                self.credentialsContinuation = nil
++                credsContinuation.resume(returning: (appleID, password))
+             }
+             
+             authVC.completionHandler = { [weak self] (result) in
+                 guard let self = self else { return }
+                 if result == nil {
+-                    // Cancelled
++                    self.signInCancelled = true
++                    self.activeAuthCompletionHandler = nil
+                     if let credsContinuation = self.credentialsContinuation {
+                         self.credentialsContinuation = nil
+                         credsContinuation.resume(throwing: OperationError.cancelled)
+@@ -108,6 +124,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     
+     @MainActor
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
++        if signInCancelled { return .cancel }
+         guard self.isPresenterAvailable else {
+             throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for 2FA verification code because presenting view controller is unavailable")
+         }
+@@ -198,6 +215,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+
+     @MainActor
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision {
++        if signInCancelled { return .cancel }
+         guard self.isPresenterAvailable else {
+             return .cancel
+         }
+@@ -725,7 +743,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     
+     @MainActor
+     func complete() async {
+-        if self.navigationController.presentingViewController != nil {
++        if !signInCancelled && self.navigationController.presentingViewController != nil {
+             self.navigationController.dismiss(animated: true)
+         }
+     }
+@@ -753,6 +771,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+
+     @MainActor
+     func warnOutdatedAnisetteServer() async throws -> Bool {
++        try await checkSignInActive(finishing: false)
+         guard let presenter = self.activePresenter else {
+             throw OperationError.invalidParameters("SignInFlowHandler: Cannot show outdated anisette warning because presenting view controller is unavailable")
+         }

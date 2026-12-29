@@ -137,3 +137,14 @@ an isolated defaults suite and fake responses, including an import during a
 pending download. Confirm server selection, offline mode, hidden entries and
 refresh on device. These changes protect the list during outages. They do
 not repair remote servers or renew a rejected pairing.
+
+## Build 3.8.23
+
+The [December 29 investigation](sign-in-investigation-2026-12-29.md) explains the
+evidence and remaining risks. The verification and sign-in patches apply after
+the previous five. They distinguish service failures from a rejected code,
+limit overlapping sign-in work, remove sensitive authentication diagnostics,
+preserve existing certificates on cancellation and check portal inventories
+before issuance. The offline tests compare the old and new verification parsers.
+The build keeps the same dependency pins, app identity, signing settings and
+network configuration. Physical-device validation is still required.
