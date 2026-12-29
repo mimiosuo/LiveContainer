@@ -33,7 +33,7 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.20", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.21", "unexpected LiveContainer build")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
@@ -55,7 +55,8 @@ def verify(path, kind):
         binary = ipa.read(ssroot + sidestore["CFBundleExecutable"])
         for field in (b"X-Apple-Client-App-Name", b"X-Apple-I-Client-Bundle-Id"):
             require(field in binary, f"missing SideSign request field {field.decode()}")
-        for marker in (b"Missing app or main refresh profile", b"Apple sign-in is rate limited"):
+        for marker in (b"Missing app or main refresh profile", b"Apple sign-in is rate limited",
+                       b"Your pairing file is still saved.", b"No active pairing file"):
             require(marker in binary, f"missing SideStore update {marker.decode()}")
         if kind == "input":
             for relative in ("Intents.intentdefinition", "ViewApp.intentdefinition",

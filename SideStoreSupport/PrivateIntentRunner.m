@@ -42,6 +42,10 @@ static NSError *PrivateIntentError(NSInteger code, NSString *description) {
     options.donateToTranscript = NO;
 
     LNAppContext* context = [[contextClass alloc] init];
+    if (!action || !options || !context) {
+        completion(nil, PrivateIntentError(4, @"Unable to initialize the SideStore refresh action"));
+        return nil;
+    }
     NSProgress *reportingProgress = [NSProgress progressWithTotalUnitCount:1];
     [context performAction:action
                    options:options

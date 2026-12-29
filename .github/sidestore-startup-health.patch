@@ -1,0 +1,778 @@
+diff --git a/AltStore/Core/Extensions/Date+RelativeDate.swift b/AltStore/Core/Extensions/Date+RelativeDate.swift
+index 17d34d7..61c782a 100644
+--- a/AltStore/Core/Extensions/Date+RelativeDate.swift
++++ b/AltStore/Core/Extensions/Date+RelativeDate.swift
+@@ -10,6 +10,12 @@ import Foundation
+
+ public extension Date
+ {
++    // Some iOS 27.2 betas lack the SDK's weak-linked Date comparison.
++    // Use the same inclusive boundary for profiles and certificates.
++    func sideStoreHasExpired(at now: Date = Date()) -> Bool {
++        timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate
++    }
++
+     static let shortDateFormatter: DateFormatter = {
+         let dateFormatter = DateFormatter()
+         dateFormatter.dateStyle = .short
+diff --git a/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift b/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
+index e5b1afe..f23795e 100644
+--- a/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
++++ b/AltStore/Core/Model/DatabaseManager/DatabaseManager.swift
+@@ -402,7 +402,7 @@ public class DatabaseManager: @unchecked Sendable
+         if let binaryCert = CertificateManager.shared.getSigningCertificate(at: localAppBundle.fileURL) {
+             binaryCertSerial = binaryCert.serialNumber
+             CertificateManager.shared.saveX509Certificate(binaryCert)
+-            if binaryCert.expiryDate <= Date() {
++            if binaryCert.expiryDate.sideStoreHasExpired() {
+                 status = .expired
+             }
+         }
+diff --git a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift
+index 11b9bfb..a3a52f5 100644
+--- a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
++++ b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
+@@ -171,6 +171,9 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
+                     operation?.presentsFinishedNotification = true
+                     
+                     try await self.requestToContinueInForeground()
++                    // The timer finished first. Consume the refresh result too,
++                    // including a late failure after foreground handoff.
++                    try await taskGroup.waitForAll()
+                 }
+             }
+             
+@@ -194,35 +197,27 @@ private extension RefreshAllAppsIntent
+         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let installedApps = await context.perform { InstalledApp.fetchAppsForRefreshingAll(in: context) }
+         
+-        try await withCheckedThrowingContinuation { continuation in
+-            let operation = try? AppManager.shared.backgroundRefresh(installedApps, presentsNotifications: self.presentsNotifications) { (result) in
+-                do
+-                {
+-                    let results = try result.get()
+-                    
+-                    for (_, result) in results
+-                    {
+-                        guard case let .failure(error) = result else { continue }
+-                        throw error
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++            let operation: BackgroundRefreshAppsOperation
++            do {
++                operation = try AppManager.shared.backgroundRefresh(installedApps, presentsNotifications: self.presentsNotifications) { result in
++                    do {
++                        for outcome in try result.get().values {
++                            _ = try outcome.get()
++                        }
++                        continuation.resume()
++                    } catch OperationError.noInstalledApps {
++                        continuation.resume()
++                    } catch {
++                        continuation.resume(throwing: error)
+                     }
+-                    
+-                    continuation.resume()
+-                }
+-                catch OperationError.noInstalledApps
+-                {
+-                    continuation.resume()
+                 }
+-                catch
+-                {
+-                    continuation.resume(throwing: error)
+-                }
+-            }
+-            
+-            guard let operation else {
+-                debugLog("[RefreshAllAppsIntent] backgroundRefresh instance is nil")
+-                return 
++            } catch {
++                // Initialization can throw before any completion exists.
++                continuation.resume(throwing: error)
++                return
+             }
+-            
++
+             operation.ignoresServerNotFoundError = false
+             
+             self.progress.addChild(operation.progress, withPendingUnitCount: 1)
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 9397828..6191d02 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -568,8 +568,14 @@ final class AppManager: ObservableObject, @unchecked Sendable
+                 try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
+             } catch {
+                 actualGroup.error = error
+-                let results = Dictionary(uniqueKeysWithValues: installedApps.map { ($0.bundleIdentifier, Result<InstalledApp, Error>.failure(error)) })
+-                actualGroup.completionHandler?(results)
++                // Keep outcomes committed before a later batch failure. Duplicate
++                // bundle IDs must not trap while reporting the original error.
++                var results = actualGroup.results
++                for app in installedApps where results[app.bundleIdentifier] == nil {
++                    results[app.bundleIdentifier] = .failure(error)
++                }
++                let completed = results
++                await MainActor.run { actualGroup.completionHandler?(completed) }
+             }
+         }
+         
+@@ -773,8 +779,9 @@ extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorL
+     
+     func isActivelyManagingApp(withBundleID bundleID: String) -> Bool
+     {
+-        let isActivelyManaging = self.installationProgress.keys.contains(bundleID) || self.refreshProgress.keys.contains(bundleID)
+-        return isActivelyManaging
++        progressLock.withLock {
++            installationProgress[bundleID] != nil || refreshProgress[bundleID] != nil
++        }
+     }
+     
+     var isActivelyManagingAnyApp: Bool
+diff --git a/SideStore/Core/Certificates/CodeSignValidator.swift b/SideStore/Core/Certificates/CodeSignValidator.swift
+index 99e202e..efab81d 100644
+--- a/SideStore/Core/Certificates/CodeSignValidator.swift
++++ b/SideStore/Core/Certificates/CodeSignValidator.swift
+@@ -59,10 +59,10 @@ public struct CodeSignValidator {
+         }
+         
+         // 1. Expired Certificate / Profile
+-        if runningProfile.expirationDate <= Date() {
++        if runningProfile.expirationDate.sideStoreHasExpired() {
+             debugLog("[CodeSignValidator] Validation failed: expired (running profile is expired: \(runningProfile.expirationDate))")
+             return .failure(.expired)
+-        } else if runningCert.expiryDate <= Date() {
++        } else if runningCert.expiryDate.sideStoreHasExpired() {
+             debugLog("[CodeSignValidator] Validation failed: expired (running certificate is expired: \(runningCert.expiryDate))")
+             return .failure(.expired)
+         }
+diff --git a/SideStore/Core/Certificates/OCSPValidator.swift b/SideStore/Core/Certificates/OCSPValidator.swift
+index 168636b..9d19df6 100644
+--- a/SideStore/Core/Certificates/OCSPValidator.swift
++++ b/SideStore/Core/Certificates/OCSPValidator.swift
+@@ -71,7 +71,7 @@ public struct OCSPValidator {
+     //       so we still check that first just in case our live reporting wasn't good.
+     public static func validate(_ certificate: ALTX509Certificate) async throws {
+         // 1. Expiration check
+-        if certificate.expiryDate <= Date() {
++        if certificate.expiryDate.sideStoreHasExpired() {
+             debugLog("[OCSPValidator] Certificate \(certificate.serialNumber) is expired (\(certificate.expiryDate)).")
+             throw OCSPValidationError.expired
+         }
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index a76344e..2a56777 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -50,11 +50,11 @@ final class PipelineRunner: Sendable
+                                 completionHandler: @escaping (Result<InstalledApp, Error>) -> Void) -> RefreshGroup
+     {
+         let group = RefreshGroup(dbContext: dbContext)
+-        group.completionHandler = { (results) in
++        group.completionHandler = { [weak group] (results) in
+             do
+             {
+                 guard let result = results.values.first else {
+-                    throw group.error ?? OperationError.unknownResult
++                    throw group?.error ?? OperationError.unknownResult
+                 }
+                 let installedApp = try result.get()
+                 completionHandler(.success(installedApp))
+diff --git a/SideStore/Core/Operations/RefreshGroup.swift b/SideStore/Core/Operations/RefreshGroup.swift
+index b6fb581..c63ac43 100644
+--- a/SideStore/Core/Operations/RefreshGroup.swift
++++ b/SideStore/Core/Operations/RefreshGroup.swift
+@@ -22,7 +22,10 @@ final class RefreshGroup: NSObject
+     var completionHandler: (([String: Result<InstalledApp, Error>]) -> Void)?
+     var beginInstallationHandler: ((InstalledApp) -> Void)?
+         
+-    private(set) var results = [String: Result<InstalledApp, Error>]()
++    private var storedResults = [String: Result<InstalledApp, Error>]()
++    var results: [String: Result<InstalledApp, Error>] {
++        lock.withLock { storedResults }
++    }
+     
+     // Keep strong references to managed object contexts
+     // so they don't die out from under us.
+@@ -41,7 +44,7 @@ final class RefreshGroup: NSObject
+     func set(_ result: Result<InstalledApp, Error>, forAppWithBundleIdentifier bundleIdentifier: String)
+     {
+         self.lock.withLock {
+-            self.results[bundleIdentifier] = result
++            self.storedResults[bundleIdentifier] = result
+             
+             switch result
+             {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 470bddb..eaafe7c 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -39,6 +39,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+     var ignoresServerNotFoundError: Bool = true
+     
+     private let refreshIdentifier: String = UUID().uuidString
++    private let runningLock = NSLock()
+     private var runningApplications: Set<String> = []
+     
+     init(installedApps: [InstalledApp], context: OperationContext) throws {
+@@ -86,14 +87,15 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             // Wait for 1 second (1 now, 1 later in FindServerOperation) to:
+             // a) give us time to discover AltServers
+             // b) give other processes a chance to respond to requestAppState notification
+-            try? await Task.sleep(nanoseconds: 1_000_000_000)
++            try await Task.sleep(nanoseconds: 1_000_000_000)
++            let running = runningLock.withLock { runningApplications }
+
+             let filteredApps = await dbContext.perform {
+-                return self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
++                return self.installedApps.filter { !running.contains($0.bundleIdentifier) }
+             }
+
+-            if !self.runningApplications.isEmpty {
+-                self.verboseLog("[BackgroundRefreshAppsOperation] Skipping refreshing running apps: \(self.runningApplications)")
++            if !running.isEmpty {
++                self.verboseLog("[BackgroundRefreshAppsOperation] Skipping refreshing running apps: \(running)")
+             }
+
+             let results = try await self.refresh(filteredApps)
+@@ -107,9 +109,10 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+
+     private func refresh(_ apps: [InstalledApp]) async throws -> [String: Result<InstalledApp, Error>] {
+         return try await withCheckedThrowingContinuation { continuation in
+-            let group = AppManager.shared.refresh(apps, presentingViewController: nil)
+-            group.beginInstallationHandler = { [weak self] (installedApp) in
+-                guard let self = self else { return }
++            // The detached refresh can finish immediately. Install callbacks first.
++            let group = RefreshGroup(dbContext: DatabaseManager.shared.persistentContainer.newBackgroundContext())
++            group.beginInstallationHandler = { [weak self, weak group] (installedApp) in
++                guard let self, let group else { return }
+                 guard installedApp.bundleIdentifier == StoreApp.altstoreAppID else { return }
+                 
+                 if let error = group.context.error {
+@@ -120,10 +123,11 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+                     self.scheduleFinishedRefreshingNotification(for: .success(results))
+                 }
+             }
+-            group.completionHandler = { (results) in
+-                self.setProgress(100)
++            group.completionHandler = { [weak self] results in
++                self?.setProgress(100)
+                 continuation.resume(returning: results)
+             }
++            AppManager.shared.refresh(apps, presentingViewController: nil, group: group)
+         }
+     }
+     
+@@ -154,7 +158,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+         let baseName = String(CFNotificationName.appIsRunning.rawValue)
+         
+         let appID = String(notification.rawValue).replacingOccurrences(of: baseName + ".", with: "")
+-        self.runningApplications.insert(appID)
++        runningLock.withLock { _ = runningApplications.insert(appID) }
+     }
+     
+     private func scheduleFinishedRefreshingNotification(for result: Result<[String: Result<InstalledApp, Error>], Error>, delay: TimeInterval = 5) {
+diff --git a/SideStore/Core/Pairing/PairingFileManager.swift b/SideStore/Core/Pairing/PairingFileManager.swift
+index c533ea5..cc0a597 100644
+--- a/SideStore/Core/Pairing/PairingFileManager.swift
++++ b/SideStore/Core/Pairing/PairingFileManager.swift
+@@ -46,6 +46,7 @@ final class PairingFileManager: NSObject {
+     }
+
+     nonisolated func hasPairingFile(for mode: PairingProtocol) -> Bool {
++        guard mode != .unknown else { return false }
+         return FileManager.default.fileExists(atPath: pairingFileURL(for: mode).path)
+     }
+
+@@ -75,6 +76,7 @@ final class PairingFileManager: NSObject {
+     }
+
+     nonisolated func fetchPairingFile(for mode: PairingProtocol) -> String? {
++        guard mode != .unknown else { return nil }
+         let fileURL = pairingFileURL(for: mode)
+         let fm = FileManager.default
+         if fm.fileExists(atPath: fileURL.path),
+@@ -97,47 +99,66 @@ final class PairingFileManager: NSObject {
+         return nil
+     }
+     
++    // Stage each split file next to its destination. A concurrent import or a
++    // different existing file must never be replaced by an older pairing.
++    private nonisolated func copyLegacyPairing(_ file: any PairingFile) throws {
++        let fm = FileManager.default
++        let destination = pairingFileURL(for: file.mode)
++        let expected = Data(file.rawContent.utf8)
++        if !fm.fileExists(atPath: destination.path) {
++            let temporary = destination.deletingLastPathComponent()
++                .appendingPathComponent(".pairing-" + UUID().uuidString)
++            defer { try? fm.removeItem(at: temporary) }
++            try expected.write(to: temporary, options: .atomic)
++            try fm.moveItem(at: temporary, to: destination)
++        }
++        let stored = try Data(contentsOf: destination)
++        guard let actual = try PropertyListSerialization.propertyList(from: stored, format: nil) as? NSDictionary,
++              let original = try PropertyListSerialization.propertyList(from: expected, format: nil) as? NSDictionary,
++              actual.isEqual(original) else {
++            throw PairingError.unreadable("Existing pairing differs from the legacy copy.")
++        }
++    }
++
+     nonisolated func migratePairingFilesIfNeeded() {
+-        let fileManager = FileManager.default
+-        let lockdownURL = fileManager.documentsDirectory.appendingPathComponent(AppConstants.Pairing.lockdownPairingFileName)
+-        let remoteURL = fileManager.documentsDirectory.appendingPathComponent(AppConstants.Pairing.remotePairingFileName)
+-
+-        let legacyURL = fileManager.documentsDirectory.appendingPathComponent(AppConstants.Pairing.legacyPairingFileName)
+-        guard fileManager.fileExists(atPath: legacyURL.path),
+-              let content = try? String(contentsOf: legacyURL), !content.isEmpty else 
+-        { 
+-            return 
+-        }
+-
+-        let remoteRP = try? PairingFileManager.shared.parse(content: content, preferred: .rppairing)
+-        let lockdown = try? PairingFileManager.shared.parse(content: content, preferred: .lockdown)
+-        if let remoteRP {
+-            let remoteContent = remoteRP.rawContent
+-            try? remoteContent.write(to: remoteURL, atomically: true, encoding: .utf8)
+-            debugLog("[PairingFileManager] Migrated remote pairing file to '\(remoteURL.path)'.")
+-        }
+-        if let lockdown {
+-            let lockdownContent = lockdown.rawContent
+-            try? lockdownContent.write(to: lockdownURL, atomically: true, encoding: .utf8)
+-            debugLog("[PairingFileManager] Migrated lockdown pairing file to '\(lockdownURL.path)'.")
+-        }
+-        
+-        
+-        if #available(iOS 17.4, *), remoteRP != nil {
+-            Self.shared.persistedActiveProtocol = .rppairing
++        let fm = FileManager.default
++        let legacyURL = fm.documentsDirectory.appendingPathComponent(AppConstants.Pairing.legacyPairingFileName)
++        guard let original = try? Data(contentsOf: legacyURL),
++              let plist = try? PropertyListSerialization.propertyList(from: original, format: nil),
++              let xml = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
++              let content = String(data: xml, encoding: .utf8) else { return }
++
++        let remote = try? parse(content: content, preferred: .rppairing)
++        let lockdown = try? parse(content: content, preferred: .lockdown)
++        let fallback: PairingProtocol
++        if #available(iOS 17.4, *), remote != nil {
++            fallback = .rppairing
+         } else if lockdown != nil {
+-            Self.shared.persistedActiveProtocol = .lockdown
++            fallback = .lockdown
+         } else {
+-            debugLog("[PairingFileManager] The pairing file is either invalid or corrupted.")
+             return
+         }
+-        
+-        try? fileManager.removeItem(at: legacyURL)
+-        debugLog("[PairingFileManager] Removed legacy pairing file '\(legacyURL.path)'.")
+-        
+-        UserDefaults.standard.isPairingReset = false
++
++        do {
++            if let remote { try copyLegacyPairing(remote) }
++            if let lockdown { try copyLegacyPairing(lockdown) }
++            // An interrupted migration can run again. Only retire the source
++            // after every destination verifies and the input is unchanged.
++            guard try Data(contentsOf: legacyURL) == original else { return }
++            if let active = persistedActiveProtocol, hasPairingFile(for: active) {
++                // Preserve the protocol chosen before this upgrade.
++            } else if let preferred = preferredProtocol, hasPairingFile(for: preferred) {
++                persistedActiveProtocol = preferred
++            } else {
++                persistedActiveProtocol = fallback
++            }
++            UserDefaults.standard.isPairingReset = false
++            try fm.removeItem(at: legacyURL)
++        } catch {
++            debugLog("[PairingFileManager] Migration incomplete. Keeping the original pairing file.")
++        }
+     }
+-    
++
+     @discardableResult
+     nonisolated func parse(content: String, preferred: PairingProtocol? = nil) throws -> any PairingFile {
+         try PairingFileParser.parse(content: content, preferred: preferred)
+diff --git a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
+index 646b3c7..03e30f2 100644
+--- a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
++++ b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
+@@ -19,7 +19,7 @@ struct HealthCheckView: View {
+                 VStack(spacing: 12) {
+                     if let result = viewModel.minimuxerReadyResult {
+                         switch result {
+-                        case .success:
++                        case .success(true):
+                             Image(systemName: "checkmark.circle.fill")
+                                 .font(.system(size: 44))
+                                 .foregroundColor(.green)
+@@ -33,6 +33,8 @@ struct HealthCheckView: View {
+                             .font(.subheadline)
+                             .foregroundColor(.secondary)
+                             .multilineTextAlignment(.center)
++                        case .success(false):
++                            Text("Device connection could not be verified.")
+                         case .failure(let err):
+                             Image(systemName: "exclamationmark.triangle.fill")
+                                 .font(.system(size: 44))
+@@ -44,7 +46,15 @@ struct HealthCheckView: View {
+                                 .font(.subheadline)
+                                 .foregroundColor(.secondary)
+                                 .multilineTextAlignment(.center)
++                            if let hint = viewModel.guidance(for: err) {
++                                Text(hint).font(.footnote).multilineTextAlignment(.center)
++                            }
+                         }
++                        Button(viewModel.isChecking ? "Checking…" : "Check Again") {
++                            Task { await viewModel.recheck() }
++                        }
++                        .buttonStyle(.bordered)
++                        .disabled(viewModel.isChecking)
+                     } else {
+                         ProgressView("Performing Diagnostic Check...")
+                     }
+@@ -56,15 +66,15 @@ struct HealthCheckView: View {
+             // Section 2: Core Dependencies
+             Section(header: Text("Core Requirements")) {
+                 DependencyRow(
+-                    title: "Network Connectivity",
+-                    subtitle: viewModel.networkSatisfied == nil ? "Unknown" : (viewModel.isWifiSatisfied ? "Wi-Fi Active" : "No Connection"),
++                    title: "Wi-Fi Requirement",
++                    subtitle: viewModel.networkSatisfied == nil ? "Unknown" : (viewModel.isWifiSatisfied ? "Wi-Fi Active" : (viewModel.networkSatisfied == true ? "Optional for cellular refresh" : "Wi-Fi unavailable")),
+                     isSatisfied: viewModel.networkSatisfied
+                 )
+                 
+                 if viewModel.connectionMode == .localVPN {
+                     DependencyRow(
+                         title: "VPN Tunnel (utun)",
+-                        subtitle: viewModel.vpnSatisfied == nil ? "Unknown" : (viewModel.isUTunAvailable ? "Connected" : "Disconnected"),
++                        subtitle: viewModel.vpnSatisfied == nil ? "Unknown" : (viewModel.vpnSatisfied == true ? "Connected" : (viewModel.isUTunAvailable ? "Tunnel unavailable" : "Disconnected")),
+                         isSatisfied: viewModel.vpnSatisfied
+                     )
+                     
+@@ -80,14 +90,14 @@ struct HealthCheckView: View {
+                 }
+                 
+                 DependencyRow(
+-                    title: "Device Reachability (Ping)",
+-                    subtitle: viewModel.pingSatisfied == nil ? "Unknown" : (viewModel.isPingSuccessful ? "Reachable" : "Unreachable"),
++                    title: "Device Reachability",
++                    subtitle: viewModel.pingSatisfied == nil ? "Unknown" : (viewModel.pingSatisfied == true ? "Reachable" : "Unreachable"),
+                     isSatisfied: viewModel.pingSatisfied
+                 )
+                 
+                 DependencyRow(
+                     title: "Pairing file",
+-                    subtitle: viewModel.isPairingFileVerified ? "Verified" : (viewModel.isPairingFileLoaded ? "Loaded (Connection down)" : "Unverified / Missing"),
++                    subtitle: viewModel.pairingSummary,
+                     isSatisfied: viewModel.pairingSatisfied
+                 )
+             }
+@@ -96,7 +106,7 @@ struct HealthCheckView: View {
+             Section(header: Text("JIT Requirements")) {
+                 DependencyRow(
+                     title: "Developer Disk Image (DDI)",
+-                    subtitle: viewModel.isDDIMounted ? "Mounted" : "Not Mounted (JIT unavailable)",
++                    subtitle: viewModel.ddiSatisfied == nil ? "Unknown" : (viewModel.ddiSatisfied == true ? "Mounted" : "Not Mounted (JIT unavailable)"),
+                     isSatisfied: viewModel.ddiSatisfied,
+                     isOptional: true
+                 )
+diff --git a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
+index 25575ef..8c22281 100644
+--- a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
++++ b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
+@@ -10,20 +10,6 @@ import SwiftUI
+ import Minimuxer
+ import Combine
+
+-/*
+- Minimuxer.shared().isReady Result Mapping to Core Requirements Statuses:
+- 
+- | Ready Result Case                        | Network   | VPN       | IPSec     | Ping      | Pairing   | DDI       |
+- | ---------------------------------------- | --------- | --------- | --------- | --------- | --------- | --------- |
+- | .success                                 | Satisfied | Satisfied | Satisfied | Satisfied | Satisfied | Satisfied |
+- | .failure(.noConnection)                  | Failed    | Unknown   | Unknown   | Unknown   | Unknown   | Unknown   |
+- | .failure(.noVPN) / .failure(.invalidVPN) | Satisfied | Failed    | Unknown   | Unknown   | Unknown   | Unknown   |
+- | .failure(.pairingFile)                   | Satisfied | Satisfied | Satisfied | Satisfied | Failed    | Unknown   |
+- | .failure(.invalidPairing)                | Satisfied | Satisfied | Satisfied | Satisfied | Failed    | Unknown   |
+- | .failure(.mount)                         | Satisfied | Satisfied | Satisfied | Satisfied | Satisfied | Failed    |
+- | .failure(.muxerNotListening)             | Satisfied | Satisfied | Satisfied | Satisfied | Satisfied | Satisfied |
+- */
+-
+ @MainActor
+ final class HealthCheckViewModel: ObservableObject {
+     @Published var isWifiSatisfied = false
+@@ -44,10 +30,8 @@ final class HealthCheckViewModel: ObservableObject {
+     @Published var remoteReachable = false
+     
+     @Published var activeProtocol = ""
+-    @Published var isPingSuccessful = false
+     
+-    @Published var isDDIMounted = false
+-    @Published var isPairingFileVerified = false
++    @Published private(set) var isChecking = false
+     @Published var isRPPairing = false
+     @Published var isPairingFileLoaded = false
+     
+@@ -78,16 +62,30 @@ final class HealthCheckViewModel: ObservableObject {
+         let remotePeerIp: String?
+         let remoteReachable: Bool
+         let protocolStr: String
+-        let pingSuccess: Bool
+-        let ddi: Bool
+-        let pairingVerified: Bool
++        let ddi: Bool?
++        let cellularEnabled: Bool
+         let isRpPairing: Bool
+         let isPairingLoaded: Bool
+         let readyResult: Result<Bool, MinimuxerError>
+         let scanned: [LocalInterfaceInfo]
+     }
+
+-    nonisolated private func fetchMetrics() async -> HealthCheckMetrics {
++    nonisolated private func fetchMetrics(observed: Result<Bool, MinimuxerError>?) async -> HealthCheckMetrics {
++        // Readiness already probes the endpoint and fetches the device ID.
++        // Network events carry a completed Wi-Fi check. Repeat it only for
++        // a manual check or when cellular mode uses different requirements.
++        let cellularEnabled = CellularRefreshManager.shared.isEnabled
++        let readyResult: Result<Bool, MinimuxerError>
++        if let observed, !cellularEnabled {
++            readyResult = observed
++        } else {
++            readyResult = await isMinimuxerReady()
++        }
++        var ddi: Bool?
++        if case .success(true) = readyResult, !Task.isCancelled {
++            // Developer disk images are optional for ordinary refreshes.
++            ddi = try? await minimuxer.core.isDDIMounted()
++        }
+         let mode = await minimuxer.core.getConnectionMode()
+         let wifi = minimuxer.network.isWifiSatisfied
+         let wired = minimuxer.network.isWiredSatisfied
+@@ -116,14 +114,8 @@ final class HealthCheckViewModel: ObservableObject {
+             protocolStr = "Unknown"
+         }
+         
+-        let targetIp = mode == .localVPN ? (overrideTunnelPeerEffective ? overrideTunnelPeerIp : (ConnectionConfig.shared.tunnelPeerIp ?? "")) : remoteServerIp
+-        let pingSuccess = !targetIp.isEmpty && minimuxer.core.testDeviceConnection(ifaddr: targetIp)
+-        
+-        let ddi = (try? await minimuxer.core.isDDIMounted()) ?? false
+-        let pairingVerified = (try? await fetchUDID(forceLive: true)) != nil
+-        let isRpPairing = minimuxer.core.pairingFileType == .rppairing
++        let isRpPairing = pairingType == .rppairing
+         let isPairingLoaded = minimuxer.core.isPairingFileLoaded
+-        let readyResult = await minimuxer.core.isReady(withDDIMountCheck: true)
+         let scanned = minimuxer.network.activeInterfaces
+         
+         return HealthCheckMetrics(
+@@ -132,18 +124,24 @@ final class HealthCheckViewModel: ObservableObject {
+             tunnelIfaceIp: tunnelIfaceIp, tunnelIfaceSubnetMask: tunnelIfaceSubnetMask, tunnelPeerIp: tunnelPeerIp,
+             overrideTunnelPeerIp: overrideTunnelPeerIp, overrideTunnelPeerEffective: overrideTunnelPeerEffective,
+             remoteServerIp: remoteServerIp, remotePeerIp: remotePeerIp, remoteReachable: remoteReachable,
+-            protocolStr: protocolStr, pingSuccess: pingSuccess,
+-            ddi: ddi, pairingVerified: pairingVerified, isRpPairing: isRpPairing, isPairingLoaded: isPairingLoaded,
++            protocolStr: protocolStr, ddi: ddi, cellularEnabled: cellularEnabled,
++            isRpPairing: isRpPairing, isPairingLoaded: isPairingLoaded,
+             readyResult: readyResult, scanned: scanned
+         )
+     }
+
++    func recheck(observed: Result<Bool, MinimuxerError>? = nil) async {
++        guard !isChecking, !Task.isCancelled else { return }
++        isChecking = true
++        defer { isChecking = false }
++        let metrics = await fetchMetrics(observed: observed)
++        guard !Task.isCancelled else { return }
++        updateUI(metrics: metrics, status: computeStatuses(metrics))
++    }
++
+     func observeMetrics() async {
+-        // Perform initial diagnostics load
+-        let initialMetrics = await self.fetchMetrics()
+-        let initialStatus = self.computeStatuses(initialMetrics)
+-        self.updateUI(metrics: initialMetrics, status: initialStatus)
+-        
++        await recheck()
++        guard !Task.isCancelled else { return }
+         await withTaskGroup(of: Void.self) { group in
+             // Immediate Network & Interface Updates (Wi-Fi, interfaces, VPN tunnel presence)
+             group.addTask {
+@@ -155,11 +153,9 @@ final class HealthCheckViewModel: ObservableObject {
+
+             // Minimuxer Readiness Updates (Ping, DDI mount, Pairing verification, Muxer status)
+             group.addTask {
+-                for await _ in minimuxerStatusPublisher.values {
++                for await result in minimuxer.core.statusPublisher.values {
+                     guard !Task.isCancelled else { break }
+-                    let metrics = await self.fetchMetrics()
+-                    let status = self.computeStatuses(metrics)
+-                    await self.updateUI(metrics: metrics, status: status)
++                    await self.recheck(observed: result)
+                 }
+             }
+         }
+@@ -175,7 +171,7 @@ final class HealthCheckViewModel: ObservableObject {
+         self.isUTunAvailable = network.isUTunAvailable
+         self.isIKEv2IPSecAvailable = network.isIKEv2IPSecAvailable
+         self.availableInterfaces = network.activeInterfaces
+-        self.networkSatisfied = network.isWifiSatisfied
++        self.networkSatisfied = network.isWifiSatisfied || CellularRefreshManager.shared.isEnabled
+         if self.connectionMode == .localVPN {
+             self.vpnSatisfied = network.isUTunAvailable
+             if !self.isRPPairing {
+@@ -196,51 +192,65 @@ final class HealthCheckViewModel: ObservableObject {
+     nonisolated private func computeStatuses(
+         _ m: HealthCheckMetrics
+     ) -> CoreRequirementStatuses {
+-        let netSat = m.wifi
+-        let vpnSat = m.utun
+-        let isRp = m.protocolStr == "Remote Pairing"
+-        let ipsecSat = isRp ? nil : m.ipsec
+-
++        let netSat = m.wifi || m.cellularEnabled
++        let vpnSat: Bool? = m.connectionMode == .localVPN ? m.utun : nil
++        let ipsecSat: Bool? = m.connectionMode == .localVPN && !m.isRpPairing ? m.ipsec : nil
+         switch m.readyResult {
+-        case .success:
+-            let pingSat = m.pingSuccess
+-            let isPairingLoaded = minimuxer.core.isPairingFileLoaded
+-            let pairingSat: Bool? = m.pairingVerified ? true : (isPairingLoaded ? nil : false)
+-            let ddiSat = m.ddi
+-            return (netSat, vpnSat, ipsecSat, pingSat, pairingSat, ddiSat)
+-
++        case .success(true):
++            return (netSat, vpnSat, ipsecSat, true, true, m.ddi)
++        case .success(false):
++            return (netSat, vpnSat, ipsecSat, nil, nil, nil)
+         case .failure(let error):
+-            var pingSat: Bool? = m.pingSuccess
+-            let isPairingLoaded = minimuxer.core.isPairingFileLoaded
+-            var pairingSat: Bool? = m.pairingVerified ? true : (isPairingLoaded ? nil : false)
+-            var ddiSat: Bool? = m.ddi
+-
+             switch error {
+             case .noConnection:
+                 return (false, nil, nil, nil, nil, nil)
+-            case .notStarted, .pairingNotLoaded:
+-                return (nil, nil, nil, nil, nil, nil)
+-            case .noVPN, .invalidVPN:
++            case .pairingNotLoaded:
++                return (netSat, vpnSat, ipsecSat, nil, false, nil)
++            case .noVPN:
+                 return (netSat, false, nil, nil, nil, nil)
++            case .invalidVPN:
++                // A visible interface does not guarantee a usable tunnel.
++                return (netSat, false, ipsecSat, nil, nil, nil)
+             case .noDevice, .notReachable:
+-                pingSat = false
+-                pairingSat = nil
+-                ddiSat = nil
++                return (netSat, vpnSat, ipsecSat, false, nil, nil)
+             case .invalidPairing:
+-                pairingSat = false
+-                ddiSat = nil
+-            case .mount:
+-                ddiSat = false
++                return (netSat, vpnSat, ipsecSat, nil, false, nil)
+             case .muxerNotListening:
+-                break
++                return (netSat, vpnSat, ipsecSat, true, true, nil)
+             default:
+-                break
++                return (netSat, vpnSat, ipsecSat, nil, nil, nil)
+             }
++        }
++    }
+
+-            return (netSat, vpnSat, ipsecSat, pingSat, pairingSat, ddiSat)
++    var pairingSummary: String {
++        if pairingSatisfied == true { return "Verified" }
++        if case .failure(.invalidPairing)? = minimuxerReadyResult { return "Pairing rejected" }
++        if isPairingFileLoaded { return "Loaded, awaiting verification" }
++        if PairingFileManager.shared.hasPairingFile() { return "Saved, awaiting load" }
++        return "No active pairing file"
++    }
++
++    func guidance(for error: MinimuxerError) -> String? {
++        switch error {
++        case .notStarted, .pairingNotLoaded:
++            if !PairingFileManager.shared.hasPairingFile() {
++                return "Open Pairing File Management and select or import a file for this device."
++            }
++            return connectionMode == .localVPN
++                ? "Connect the local VPN, then reopen SideStore. Your pairing file is still saved."
++                : "Check the remote endpoint, then reopen SideStore. Your pairing file is still saved."
++        case .invalidPairing:
++            return "Check that the pairing file belongs to this device and matches the selected protocol."
++        case .noVPN, .invalidVPN:
++            return "Check the local VPN connection, then run Check Again."
++        case .notReachable, .noDevice:
++            return "Check the configured endpoint and device connection, then run Check Again."
++        default:
++            return nil
+         }
+     }
+-    
++
+     @MainActor
+     func updateUI(metrics: HealthCheckMetrics, status: CoreRequirementStatuses) {
+         self.connectionMode = metrics.connectionMode
+@@ -261,10 +271,7 @@ final class HealthCheckViewModel: ObservableObject {
+         self.remoteReachable = metrics.remoteReachable
+         
+         self.activeProtocol = metrics.protocolStr
+-        self.isPingSuccessful = metrics.pingSuccess
+         
+-        self.isDDIMounted = metrics.ddi
+-        self.isPairingFileVerified = metrics.pairingVerified
+         self.isRPPairing = metrics.isRpPairing
+         self.isPairingFileLoaded = metrics.isPairingLoaded
+         
+diff --git a/scripts/PairingImportRegression.swift b/scripts/PairingImportRegression.swift
+index af80cfe..402fae2 100644
+--- a/scripts/PairingImportRegression.swift
++++ b/scripts/PairingImportRegression.swift
+@@ -102,6 +102,43 @@ struct PairingImportRegression {
+             _ = try manager.importPairingContent("invalid", preferred: .rppairing)
+             fatalError("Invalid input accepted")
+         } catch PairingError.invalidPlist(_) {}
++        let legacy = fixtureRoot.appendingPathComponent(AppConstants.Pairing.legacyPairingFileName)
++        let rpFile = manager.pairingFileURL(for: .rppairing)
++        let ldFile = manager.pairingFileURL(for: .lockdown)
++        let newer = try xml(["identifier": "newer", "private_key": fake, "public_key": fake])
++        try newer.write(to: rpFile, atomically: true, encoding: .utf8)
++        try bytes.write(to: legacy)
++        manager.migratePairingFilesIfNeeded()
++        try check(try Data(contentsOf: legacy) == bytes, "Removed conflicting legacy data")
++        try check(try Data(contentsOf: rpFile) == Data(newer.utf8), "Overwrote newer pairing")
++
++        try fm.removeItem(at: rpFile)
++        try fm.removeItem(at: ldFile)
++        try fm.createDirectory(at: ldFile, withIntermediateDirectories: false)
++        manager.preferredProtocol = .lockdown
++        manager.persistedActiveProtocol = .lockdown
++        manager.migratePairingFilesIfNeeded()
++        try check(try Data(contentsOf: legacy) == bytes, "Partial migration lost its input")
++        try check(manager.persistedActiveProtocol == .lockdown, "Failed migration changed active mode")
++        try fm.removeItem(at: ldFile)
++        manager.migratePairingFilesIfNeeded()
++        try check(!fm.fileExists(atPath: legacy.path), "Unable to finish interrupted migration")
++        try check(manager.persistedActiveProtocol == .lockdown, "Changed working protocol")
++        try check(try PairingFileParser.parse(content: String(contentsOf: ldFile, encoding: .utf8)).mode == .lockdown, "Missing lockdown data")
++        try check(try PairingFileParser.parse(content: String(contentsOf: rpFile, encoding: .utf8)).mode == .rppairing, "Missing remote data")
++
++        try fm.removeItem(at: ldFile)
++        try fm.removeItem(at: rpFile)
++        manager.preferredProtocol = nil
++        manager.persistedActiveProtocol = nil
++        try Data(contentsOf: binary).write(to: legacy)
++        manager.migratePairingFilesIfNeeded()
++        try check(!fm.fileExists(atPath: legacy.path) && manager.hasPairingFile(), "Binary legacy migration failed")
++        try check(!manager.hasPairingFile(for: .unknown), "Unknown protocol exposed lockdown file")
++        try Data([0, 1, 2]).write(to: legacy)
++        manager.migratePairingFilesIfNeeded()
++        try check(try Data(contentsOf: legacy) == Data([0, 1, 2]), "Removed unrecognized input")
++        print("PASS for migration conflicts, interrupted writes, protocol retention and binary files")
+         print("PASS: mixed import ambiguity, explicit protocol selection, preference, separate files, original preserved, wrong protocol, invalid input, binary plist")
+     }
+ }

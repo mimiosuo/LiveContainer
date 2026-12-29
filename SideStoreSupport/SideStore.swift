@@ -155,6 +155,13 @@ class RefreshHandler: NSObject, RefreshServer {
                 }
             }
 
+            ext.setRequestCancellationBlock { [weak self, weak ext] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, let ext, self.ext === ext else { return }
+                    self.interrupt("LiveProcess cancelled the SideStore refresh.")
+                }
+            }
+
             let uuid = await ext.beginRequest(withInputItems: [extensionItem])
             guard self.ext === ext else { throw failure("Built-in SideStore quit during launch.") }
             sideStorePid = ext.pid(forRequestIdentifier: uuid)
