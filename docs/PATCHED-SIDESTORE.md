@@ -84,3 +84,34 @@ retention on an actual device. Back up first and preserve the existing signing
 identity and extensions. Stay signed in if an account is working. Check the
 [ongoing login issue](https://github.com/SideStore/SideStore/issues/1882) before
 attempting a new login. No account recovery or service availability is guaranteed.
+
+## Build 3.8.21
+
+The combined app applies an additional local patch after the 3.8.20 changes.
+Dependency pins, login requests, background keepalive preferences, signing and
+bundle identifiers are unchanged.
+
+- The four profile and certificate checks use the same inclusive expiration
+  boundary without the weak-linked date operator reported in
+  [SideStore PR 1880](https://github.com/SideStore/SideStore/pull/1880).
+- Legacy XML and binary pairing files are split with the pinned parser. Each
+  destination is created without replacing existing files. A conflict or failed
+  write retains the legacy source. Successful migration preserves a working
+  active protocol. This cannot repair pairing that the device has revoked.
+- Health Check distinguishes missing, unloaded and rejected pairings. It
+  reuses readiness probes, checks optional JIT support separately and offers
+  **Check Again** after a connection change. See
+  [SideStore issue 1872](https://github.com/SideStore/SideStore/issues/1872).
+- Background refresh sets callbacks before work starts, breaks reference cycles,
+  forwards initialization and late errors, and preserves completed outcomes after
+  partial failure. LiveProcess cancellation unblocks the waiting Shortcut.
+- Window mounting and teardown guards draw on LiveContainer proposals
+  [1787](https://github.com/LiveContainer/LiveContainer/pull/1787) and
+  [1788](https://github.com/LiveContainer/LiveContainer/pull/1788).
+  Dock layout and gestures tolerate a disappearing window.
+
+Offline checks exercise date boundaries, pairing migration, Health Check and
+refresh callbacks. Both archives must contain the updated SideStore code.
+On device, back up first and update in place. Check existing containers, Health
+Check with the VPN connected, a manual refresh and a Shortcut. Test virtual
+windows and lock-screen automation separately. Keep working sessions signed in.
