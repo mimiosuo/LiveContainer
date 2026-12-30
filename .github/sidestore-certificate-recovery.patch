@@ -1,0 +1,970 @@
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+index 7c79f26..8430667 100644
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -89,6 +89,89 @@ public class Keychain
+
+     private let certificateWriteLock = NSLock()
+
++    enum CertificateStorageError: LocalizedError {
++        case unavailable
++        case changed
++        case active
++        case incomplete
++        var errorDescription: String? {
++            switch self {
++            case .unavailable: return "Could not verify the certificate in Keychain. Unlock the device and check the existing certificate before retrying."
++            case .changed: return "The saved certificate changed. Reload the certificate list before clearing its key."
++            case .active: return "Deactivate this certificate before clearing its local private key."
++            case .incomplete: return "Keychain could not restore all previous certificate data. Check your backup before making further changes."
++            }
++        }
++    }
++
++    // Call with certificateWriteLock held. Keychain has no multi-item transaction.
++    // Read every old value first, then verify changes and roll back only our writes.
++    private func writeCertificates(_ items: [(String, Data)]) throws {
++        var changed: [(key: String, previous: Data?, proposed: Data)] = []
++        do {
++            let previous = try items.map { try keychain.getData($0.0) }
++            for (index, item) in items.enumerated() {
++                let (key, value) = item
++                if previous[index] == value { continue }
++                changed.append((key, previous[index], value))
++                try keychain.set(value, key: key)
++                guard try keychain.getData(key) == value else { throw CertificateStorageError.unavailable }
++            }
++        } catch {
++            var restored = true
++            for change in changed.reversed() {
++                do {
++                    let actual = try keychain.getData(change.key)
++                    if actual == change.previous { continue }
++                    guard actual == change.proposed else { restored = false; continue }
++                    if let original = change.previous {
++                        try keychain.set(original, key: change.key)
++                    } else {
++                        try keychain.remove(change.key)
++                    }
++                    if try keychain.getData(change.key) != change.previous { restored = false }
++                } catch { restored = false }
++            }
++            throw restored ? CertificateStorageError.unavailable : CertificateStorageError.incomplete
++        }
++    }
++
++    func readSigningArchive() throws -> (data: Data, password: String?)? {
++        certificateWriteLock.lock()
++        defer { certificateWriteLock.unlock() }
++        do {
++            guard let data = try keychain.getData("signingCertificate") else { return nil }
++            let password = try keychain.getString("signingCertificatePassword")
++            return (data, password)
++        } catch { throw CertificateStorageError.unavailable }
++    }
++
++    func storeSigningArchive(_ data: Data, serial: String, activateWith password: String? = nil) throws {
++        guard !data.isEmpty, !serial.isEmpty else { throw CertificateStorageError.unavailable }
++        certificateWriteLock.lock()
++        defer { certificateWriteLock.unlock() }
++        var entries = [("importedCert_" + serial, data)]
++        if let password {
++            // KeychainAccess represents strings as UTF-8 data.
++            entries.append(("signingCertificatePassword", Data(password.utf8)))
++            entries.append(("signingCertificate", data))
++        }
++        try writeCertificates(entries)
++    }
++
++    // Only the explicit, confirmed Clear Key action can enter this path.
++    func replaceLocalArchive(_ expected: Data, serial: String, publicData: Data, activeSnapshot: Data?) throws {
++        certificateWriteLock.lock()
++        defer { certificateWriteLock.unlock() }
++        let key = "importedCert_" + serial
++        guard !expected.isEmpty, !publicData.isEmpty, !serial.isEmpty, expected != publicData,
++              try keychain.getData(key) == expected,
++              try keychain.getData("signingCertificate") == activeSnapshot else {
++            throw CertificateStorageError.changed
++        }
++        try writeCertificates([(key, publicData)])
++    }
++
+     // Remote inventory reads must never replace a saved signing archive with
+     // public-only data, including when a keychain read temporarily fails.
+     func cachePublicCertificate(_ data: Data, serial: String) throws {
+@@ -97,6 +180,7 @@ public class Keychain
+         let key = "importedCert_" + serial
+         guard try self.keychain.getData(key) == nil else { return }
+         try self.keychain.set(data, key: key)
++        guard try self.keychain.getData(key) == data else { throw CertificateStorageError.unavailable }
+     }
+
+     public subscript(certificateSerial serial: String) -> Data? {
+@@ -152,6 +236,8 @@ public class Keychain
+     
+     public func clearCertificates()
+     {
++        certificateWriteLock.lock()
++        defer { certificateWriteLock.unlock() }
+         // Legacy
+         self.signingCertificatePrivateKey = nil
+         self.signingCertificateSerialNumber = nil
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..a082c78 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -59,7 +59,7 @@ enum AnisetteProvider {
+             },
+             onSuccess: { successfulServer in
+                 UserDefaults.standard.menuAnisetteURL = successfulServer.absoluteString
+-                debugLog("[AnisetteProvider] Successfully fetched Anisette data from \(successfulServer.absoluteString)")
++                debugLog("[AnisetteProvider] Remote Anisette data received.")
+             }
+         )
+
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index 78ea474..790820a 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -41,8 +41,6 @@ public final class AuthManager: @unchecked Sendable {
+     
+     private init() {}
+     
+-    private var team: ALTTeam?
+-    private var session: ALTAppleAPISession?
+
+     public var isAuthenticated: Bool {
+         let hasEmail = Keychain.shared.appleIDEmailAddress != nil
+@@ -85,8 +83,6 @@ public final class AuthManager: @unchecked Sendable {
+         keepAnisetteHeaders: Bool = true,
+         keepSideSignHeaders: Bool = true
+     ) async {
+-        self.session = nil
+-        self.team = nil
+         if !keepCertificate {
+             debugLog("[AuthManager] Clearing signing certificate in cert manager and keychain.")
+             CertificateManager.shared.clearActiveCertificate()
+@@ -118,35 +114,27 @@ public final class AuthManager: @unchecked Sendable {
+     
+     @discardableResult
+     public func getAuthenticatedSession() async throws -> ALTAppleAPISession {
+-        return try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session") {
+-            guard let adsid = self.adsid,                           // directory services id
+-                  let xcodeToken = self.xcodeToken else             // xcode token
+-            {
+-                debugLog("[AuthManager] No stored tokens found.")
+-                throw OperationError.notAuthenticated
+-            }
+-            let anisetteData = try await AnisetteProvider.fetch()   // one time pass
+-            let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+-            
+-            let session = ALTAppleAPISession(
+-                dsid: adsid,
+-                authToken: xcodeToken,
+-                anisetteData: anisetteData,
+-                xcodeVersion: xcodeVersion
+-            )
+-            self.session = session
+-            return session
++        try Task.checkCancellation()
++        let session: ALTAppleAPISession = try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session") {
++            guard let adsid = self.adsid, !adsid.isEmpty,
++                  let token = self.xcodeToken, !token.isEmpty else { throw OperationError.notAuthenticated }
++            let anisette = try await AnisetteProvider.fetch()
++            let version = await AnisetteConfigManager.shared.resolvedXcodeVersion()
++            return ALTAppleAPISession(dsid: adsid, authToken: token, anisetteData: anisette, xcodeVersion: version)
+         }
++        // Every waiter rechecks after suspension. An older coalesced task
++        // cannot supply another account's session after a switch or sign-out.
++        try Task.checkCancellation()
++        guard session.dsid == self.adsid, session.authToken == self.xcodeToken else {
++            throw OperationError.notAuthenticated
++        }
++        return session
+     }
+
+     public func getAuthenticatedTeam() async throws -> ALTTeam {
+-        if let team = self.team {
+-            return team
+-        }
+-        
+-        let team = try await self.resolveActiveTeam()
+-        self.team = team
+-        return team
++        // A saved team can change even if post-login provisioning fails.
++        // Read the active Core Data record instead of holding a stale team.
++        try await self.resolveActiveTeam()
+     }
+
+     private func resolveActiveTeam() async throws -> ALTTeam {
+@@ -187,10 +175,7 @@ public final class AuthManager: @unchecked Sendable {
+             skipResign: skipResign,
+             skipHowTos: skipHowTos
+         )
+-        let result = try await signInOperation.execute()
+-        self.team = result.team
+-        self.session = result.session
+-        return result
++        return try await signInOperation.execute()
+     }
+     
+     
+diff --git a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+index f99d3b1..d9818f9 100644
+--- a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
++++ b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+@@ -26,10 +26,22 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+     }
+     
+     func resolveCertificate(for team: ALTTeam) async throws -> ALTCertificate? {
++        // Retain a selected or newly issued certificate only for this call.
++        // On a storage failure, Retry must never issue another certificate.
++        var pending: ALTCertificate?
+         while true {
++            try Task.checkCancellation()
+             do {
+-                return try await self.performCertificateResolution(for: team)
++                if pending == nil {
++                    let resolution = try await self.performCertificateResolution(for: team)
++                    guard resolution.activate else { return resolution.certificate }
++                    pending = resolution.certificate
++                }
++                guard let certificate = pending else { return nil }
++                try CertificateManager.shared.setActiveCertificate(certificate)
++                return certificate
+             } catch {
++                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                 if let handler = self.handler {
+                     let decision = await handler.resolveProvisioningError(error)
+                     switch decision {
+@@ -47,8 +59,14 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+         }
+     }
+     
+-    private func performCertificateResolution(for team: ALTTeam) async throws -> ALTCertificate? {
+-        let activeCert = CertificateManager.shared.activeCertificate?.certificate
++    private func performCertificateResolution(for team: ALTTeam) async throws -> (certificate: ALTCertificate?, activate: Bool) {
++        var activeCert = CertificateManager.shared.activeCertificate?.certificate
++        if activeCert == nil, !self.skipCertificateProvisioning {
++            // An inaccessible keychain at launch is not an empty inventory.
++            do { activeCert = try CertificateManager.shared.loadActiveCertificate()?.certificate }
++            catch let storage as Keychain.CertificateStorageError { throw storage }
++            catch { debugLog("[CertificateProvisioningFlow] The active archive could not be parsed.") }
++        }
+         let isCustomCert = activeCert?.data.map { data in
+             let details = parseCertificate(derData: data)
+             return !details.subject.contains(team.identifier) && !details.issuer.contains(team.identifier)
+@@ -56,14 +74,12 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+         
+         if isCustomCert {
+             debugLog("[CertificateProvisioningFlow] Custom active certificate detected (Subject OU mismatch with Team ID '\(team.identifier)'). Bypassing portal fetch.")
+-            return activeCert
++            return (activeCert, false)
+         } else if self.skipCertificateProvisioning {
+-            return activeCert
+-        } else {
+-            let certificate = try await self.fetchCertificate(for: team)
+-            try CertificateManager.shared.setActiveCertificate(certificate)
+-            return certificate
++            return (activeCert, false)
+         }
++        let certificate = try await self.fetchCertificate(for: team)
++        return (certificate, true)
+     }
+     
+     func fetchPortalCertificates(for team: ALTTeam) async throws -> [ALTX509Certificate] {
+@@ -120,6 +136,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+         debugLog("[CertificateProvisioningFlow] Requesting certificate for machineName '\(machineName)'...")
+
+         do {
++            try Task.checkCancellation()
+             let newPortalCertificate = try await DeveloperPortalProxy.shared.createCertificate(machineName: machineName, team: team)
+             debugLog("[CertificateProvisioningFlow] Successfully requested new portal certificate (Serial: \(newPortalCertificate.serialNumber)).")
+             
+@@ -178,6 +195,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+                 var firstError: Error? = nil
+
+                 for certificate in certsToRevoke {
++                    try Task.checkCancellation()
+                     do {
+                         debugLog("[CertificateProvisioningFlow] replaceCertificate: Revoking certificate '\(certificate.machineName ?? certificate.name)' (Serial: \(certificate.serialNumber))...")
+                         _ = try await DeveloperPortalProxy.shared.revokeCertificate(certificate, team: team)
+diff --git a/SideStore/Core/Certificates/CertificateManager.swift b/SideStore/Core/Certificates/CertificateManager.swift
+index c4336cb..d9d8bcd 100644
+--- a/SideStore/Core/Certificates/CertificateManager.swift
++++ b/SideStore/Core/Certificates/CertificateManager.swift
+@@ -88,12 +88,12 @@ public final class CertificateManager: @unchecked Sendable {
+     /// Loads active signing certificate from Keychain into memory.
+     @discardableResult
+     public func loadActiveCertificate() throws -> ActiveSigningCertificate? {
+-        guard let data = Keychain.shared.signingCertificate else {
++        guard let stored = try Keychain.shared.readSigningArchive() else {
+             debugLog("[CertificateManager] loadActiveCertificate: No signingCertificate data found in Keychain.")
+             self.activeCertificate = nil
+             return nil
+         }
+-        let password = Keychain.shared.signingCertificatePassword
++        let (data, password) = stored
+         do {
+             let cert = try Self.parse(data, password: password)
+             try Self.requireSigningKey(cert)
+@@ -123,9 +123,8 @@ public final class CertificateManager: @unchecked Sendable {
+                 try Self.requireSigningKey(cert)
+                 let password = getPassword(for: cert)
+                 let p12Data = try Self.convert(cert, password: password)
+-                Keychain.shared.signingCertificate = p12Data
+-                Keychain.shared.signingCertificatePassword = password
+-                saveCertificate(cert)
++                try Keychain.shared.storeSigningArchive(p12Data, serial: cert.serialNumber, activateWith: password)
++                recordCertificate(cert.x509)
+                 let active = ActiveSigningCertificate(certificate: cert, p12Data: p12Data, password: password)
+                 self.activeCertificate = active
+                 debugLog("[CertificateManager] setActiveCertificate: Successfully stored certificate (serial: \(cert.serialNumber)).")
+@@ -157,69 +156,66 @@ public final class CertificateManager: @unchecked Sendable {
+         return base64.addingPercentEncoding(withAllowedCharacters: allowed)
+     }
+
+-    public func saveCertificate(_ cert: ALTCertificate) {
+-        guard !cert.privateKey.isEmpty else {
+-            saveX509Certificate(cert.x509)
+-            return
+-        }
+-        debugLog("[CertificateManager] saveCertificate started for serial: \(cert.serialNumber)")
+-        defer { debugLog("[CertificateManager] saveCertificate completed for serial: \(cert.serialNumber)") }
+-        
++    @discardableResult
++    public func saveCertificate(_ cert: ALTCertificate) -> Bool {
++        guard !cert.privateKey.isEmpty else { return saveX509Certificate(cert.x509) }
+         do {
+-            let password = getPassword(for: cert)
+-            let p12Data = try Self.convert(cert, password: password)
+-            debugLog("[CertificateManager] p12Data generated, size: \(p12Data.count)")
+-            Keychain.shared[certificateSerial: cert.serialNumber] = p12Data
+-            debugLog("[CertificateManager] Successfully saved p12 to keychain")
++            let data = try Self.convert(cert, password: getPassword(for: cert))
++            try Keychain.shared.storeSigningArchive(data, serial: cert.serialNumber)
++            recordCertificate(cert.x509)
++            return true
+         } catch {
+-            debugLog("[CertificateManager] Failed to export signing archive.")
+-            return
+-        }
+-        
+-        let serials = getImportedCertificateSerials()
+-        if !serials.contains(cert.serialNumber) {
+-            var updatedSerials = serials
+-            updatedSerials.append(cert.serialNumber)
+-            setImportedCertificateSerials(updatedSerials)
++            debugLog("[CertificateManager] Signing archive could not be saved.")
++            return false
+         }
+-        
+-        var metadataDict: [String: String] = getCertificateMetadata(for: cert.serialNumber) ?? [:]
+-        metadataDict["name"] = cert.name
+-        metadataDict["serialNumber"] = cert.serialNumber
+-        if let v = cert.machineIdentifier { metadataDict["machineIdentifier"] = v }
+-        if let v = cert.machineName { metadataDict["machineName"] = v }
+-        if let v = cert.requesterEmail { metadataDict["requesterEmail"] = v }
+-        setCertificateMetadata(metadataDict, for: cert.serialNumber)
+-    }
+-
+-    public func saveX509Certificate(_ x509: ALTX509Certificate) {
+-        debugLog("[CertificateManager] saveX509Certificate started for serial: \(x509.serialNumber)")
+-        defer { debugLog("[CertificateManager] saveX509Certificate completed for serial: \(x509.serialNumber)") }
+-        
+-        guard let derData = x509.data, !derData.isEmpty, !x509.serialNumber.isEmpty else { return }
++    }
++
++    @discardableResult
++    public func saveX509Certificate(_ x509: ALTX509Certificate) -> Bool {
++        guard let derData = x509.data, !derData.isEmpty, !x509.serialNumber.isEmpty else { return false }
+         do {
+             try Keychain.shared.cachePublicCertificate(derData, serial: x509.serialNumber)
++            recordCertificate(x509)
++            return true
+         } catch {
+             debugLog("[CertificateManager] Unable to cache the public certificate.")
+-            return
++            return false
+         }
++    }
+
+-        let serials = getImportedCertificateSerials()
++    func clearLocalPrivateKey(for certificate: ALTX509Certificate) throws {
++        let serial = certificate.serialNumber
++        let stored = try Keychain.shared.readSigningArchive()
++        if activeCertificate?.serialNumber == serial { throw Keychain.CertificateStorageError.active }
++        if let stored, try Self.parse(stored.data, password: stored.password).serialNumber == serial {
++            throw Keychain.CertificateStorageError.active
++        }
++        guard !serial.isEmpty, let publicData = certificate.data, !publicData.isEmpty,
++              let expected = Keychain.shared[certificateSerial: serial], expected.isPKCS12,
++              let previous = try? Self.parse(expected, password: getPassword(for: serial)),
++              Self.canSign(previous, requestedSerial: serial), previous.x509.data == publicData else {
++            throw Keychain.CertificateStorageError.changed
++        }
++        try Keychain.shared.replaceLocalArchive(expected, serial: serial, publicData: publicData, activeSnapshot: stored?.data)
++        recordCertificate(certificate)
++    }
++
++    private func recordCertificate(_ x509: ALTX509Certificate) {
++        var serials = getImportedCertificateSerials()
+         if !serials.contains(x509.serialNumber) {
+-            var updatedSerials = serials
+-            updatedSerials.append(x509.serialNumber)
+-            setImportedCertificateSerials(updatedSerials)
++            serials.append(x509.serialNumber)
++            setImportedCertificateSerials(serials)
+         }
+-        
+-        var metadataDict: [String: String] = getCertificateMetadata(for: x509.serialNumber) ?? [:]
+-        metadataDict["name"] = x509.name
+-        metadataDict["serialNumber"] = x509.serialNumber
+-        if let v = x509.machineIdentifier { metadataDict["machineIdentifier"] = v }
+-        if let v = x509.machineName { metadataDict["machineName"] = v }
+-        if let v = x509.requesterEmail { metadataDict["requesterEmail"] = v }
+-        setCertificateMetadata(metadataDict, for: x509.serialNumber)
++        let original = getCertificateMetadata(for: x509.serialNumber) ?? [:]
++        var metadata = original
++        metadata["name"] = x509.name
++        metadata["serialNumber"] = x509.serialNumber
++        if let v = x509.machineIdentifier { metadata["machineIdentifier"] = v }
++        if let v = x509.machineName { metadata["machineName"] = v }
++        if let v = x509.requesterEmail { metadata["requesterEmail"] = v }
++        if metadata != original { setCertificateMetadata(metadata, for: x509.serialNumber) }
+     }
+-    
++
+     public func getLocalCertificate(serialNumber: String) -> ALTCertificate? {
+         if let active = self.activeCertificate, active.serialNumber == serialNumber {
+             return active.certificate
+@@ -242,8 +238,8 @@ public final class CertificateManager: @unchecked Sendable {
+     }
+
+     public func getLocalX509Certificate(serialNumber: String) -> ALTX509Certificate? {
+-        if let cert = getLocalCertificate(serialNumber: serialNumber) {
+-            return cert.x509
++        if let active = activeCertificate, active.serialNumber == serialNumber {
++            return active.certificate.x509
+         }
+         if let data = Keychain.shared[certificateSerial: serialNumber] {
+             let x509: ALTX509Certificate? = data.isPKCS12
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 77fa577..8676738 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -102,6 +102,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+
+         // Resolve Team & Save State
+         let team = try await self.fetchTeam(for: account, session: session)
++        try Task.checkCancellation()
++        guard !self.isCancelled, AuthManager.shared.adsid == session.dsid,
++              AuthManager.shared.xcodeToken == session.authToken else { throw OperationError.notAuthenticated }
+         try await self.saveTeamAndAccount(team, makeActive: true)
+         reportProgress(stepWeight * 2)
+
+@@ -202,8 +205,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+         // 2. Register Current Device
+         if !self.skipDeviceRegistration {
+             self.verboseLog("[SignInOperation] Registering current device...")
+-            if let device = try await self.deviceRegistrationFlow.registerCurrentDevice(for: team) {
+-                self.debugLog("[SignInOperation] Registered current device UDID: \(device.identifier).")
++            if try await self.deviceRegistrationFlow.registerCurrentDevice(for: team) != nil {
++                self.debugLog("[SignInOperation] Registered current device.")
+                 reportProgress(stepWeight * 3)
+             } else {
+                 self.debugLog("[SignInOperation] Device registration skipped by user.")
+@@ -222,8 +225,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+         self.verboseLog("[SignInOperation] finalizeAuthentication: Starting cleanup...")
+         
+         switch result {
+-            case .failure(let error):
+-                self.debugLog("[SignInOperation] finalizeAuthentication: Failure result - \(error.localizedDescription)")
++            case .failure:
++                self.debugLog("[SignInOperation] Finalizing an incomplete sign-in.")
+                 await self.signInHandler.complete()
+                 self.verboseLog("[SignInOperation] finalizeAuthentication: invoked auth complete for .failure case...")
+                 
+@@ -336,7 +339,9 @@ private extension SignInOperation {
+
+     private func fetchTeam(for account: ALTAccount, session: ALTAppleAPISession) async throws -> ALTTeam {
+         self.verboseLog("[SignInOperation] fetchTeam: Requesting teams from Apple...")
+-        let teams = try await DeveloperPortalProxy.shared.fetchTeams(for: account)
++        // Use the session that just authenticated, even if an old background
++        // refresh is still resolving a different account.
++        let teams = try await ALTAppleAPI.shared.fetchTeams(for: account, session: session)
+         
+         guard !teams.isEmpty else {
+             throw DeveloperPortalError.noTeams
+@@ -350,7 +355,7 @@ private extension SignInOperation {
+             selectedTeam = try await self.signInHandler.resolveTeam(teams)
+         }
+         
+-        self.debugLog("[SignInOperation] fetchTeam completed successfully ('\(selectedTeam.name)').")
++        self.debugLog("[SignInOperation] Selected a team.")
+         return selectedTeam
+     }
+ }
+diff --git a/SideStore/Views/Settings/Advanced/Certificates/CertificatesView.swift b/SideStore/Views/Settings/Advanced/Certificates/CertificatesView.swift
+index 99e5a8d..97660c6 100644
+--- a/SideStore/Views/Settings/Advanced/Certificates/CertificatesView.swift
++++ b/SideStore/Views/Settings/Advanced/Certificates/CertificatesView.swift
+@@ -147,7 +147,11 @@ struct CertificatesView: View {
+             SwiftUI.Button("Import") { viewModel.submitImportPassword() }
+             SwiftUI.Button("Cancel", role: .cancel) { viewModel.cancelImport() }
+         } message: {
+-            Text("Enter the password to decrypt the imported certificate file.\n\nFile: \(viewModel.currentImportFilename)")
++            if viewModel.importNeedsCorrection {
++                Text("Could not open this archive. Check the password and file, or cancel to skip it.")
++            } else {
++                Text("Enter the password for \(viewModel.currentImportFilename).")
++            }
+         }
+         .alert("Success", isPresented: $viewModel.showAlert) {
+             SwiftUI.Button("OK", role: .cancel) { viewModel.alertMessage = nil }
+@@ -211,7 +215,7 @@ struct CertificatesView: View {
+             SwiftUI.Button("Cancel", role: .cancel) { certificateToClearKeyFor = nil }
+         } message: {
+             if let cert = certificateToClearKeyFor {
+-                Text("This will clear the locally stored private key of this certificate.\n\nName: \(cert.name)\nS/N: \(cert.serialNumber)")
++                Text("This removes the private key from the local cache. Keep a backup. Embedded copies are unchanged.\n\nName: \(cert.name)\nS/N: \(cert.serialNumber)")
+             }
+         }
+         #if !os(tvOS)
+diff --git a/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift b/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
+index 8da188f..859329d 100644
+--- a/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/Certificates/CertificatesViewModel.swift
+@@ -76,13 +76,16 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     var currentImportFilename: String {
+-        guard currentImportIndex < pendingImports.count else { return "" }
++        guard pendingImports.indices.contains(currentImportIndex) else { return "" }
+         return pendingImports[currentImportIndex].filename
+     }
+     
+     var lastUsedPassword = ""
+     var importedSerialsThisBatch = [String: (hasPrivateKey: Bool, filename: String)]()
+-    var session: ALTAppleAPISession?
++    private var inventoryID = UUID()
++    private var importID = UUID()
++    private var promptedIndex: Int?
++    @Published var importNeedsCorrection = false
+     var team: ALTTeam?
+     
+     var isPaidAccount: Bool {
+@@ -118,7 +121,7 @@ class CertificatesViewModel: ObservableObject {
+         return CertificateManager.shared.getAllLocalX509Certificates()
+     }
+     
+-    func saveLocalCertificate(_ cert: ALTCertificate) {
++    func saveLocalCertificate(_ cert: ALTCertificate) throws {
+         var cert = cert
+         if let existing = self.certificates.first(where: { $0.serialNumber == cert.serialNumber }) {
+             if cert.machineName == nil { cert.machineName = existing.machineName }
+@@ -141,7 +144,7 @@ class CertificatesViewModel: ObservableObject {
+             if cert.serialNumDecimal == nil { cert.serialNumDecimal = existing.serialNumDecimal }
+             if cert.sourceEndpoint == nil { cert.sourceEndpoint = existing.sourceEndpoint }
+         }
+-        CertificateManager.shared.saveCertificate(cert)
++        guard CertificateManager.shared.saveCertificate(cert) else { throw Keychain.CertificateStorageError.unavailable }
+     }
+     
+     func deleteLocalCertificate(serialNumber: String) {
+@@ -149,6 +152,9 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     func loadCertificates(presentingViewController: UIViewController?, isPullToRefresh: Bool = false, completion: (() -> Void)? = nil) {
++        inventoryID = UUID()
++        let requestID = inventoryID
++        self.remoteSerials = []
+         if !isPullToRefresh { self.isLoading = true }
+         self.hasFetchedRemote = false
+         self.errorMessage = nil
+@@ -164,27 +170,30 @@ class CertificatesViewModel: ObservableObject {
+         self.certificates = mergedLocal
+         
+         Task { @MainActor in
+-            defer { self.isLoading = false; completion?() }
++            defer {
++                if self.inventoryID == requestID { self.isLoading = false }
++                completion?()
++            }
++            guard self.inventoryID == requestID else { return }
+             guard AuthManager.shared.isAuthenticated else {
+                 if isPullToRefresh { self.errorMessage = OperationError.notAuthenticated.localizedDescription }
+                 return
+             }
+             do {
+-                self.session = try await AuthManager.shared.getAuthenticatedSession()
+-                self.team    = try? await AuthManager.shared.getAuthenticatedTeam()
+-                
+-                let remoteCerts = try await DeveloperPortalProxy.shared.fetchCertificates()
++                guard let account = AuthManager.shared.adsid else { throw OperationError.notAuthenticated }
++                let team = try await AuthManager.shared.getAuthenticatedTeam()
++                guard self.inventoryID == requestID, account == AuthManager.shared.adsid else { return }
++                let remoteCerts = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
++                guard self.inventoryID == requestID, !Task.isCancelled,
++                      account == AuthManager.shared.adsid else { return }
++                self.team = team
+                 var merged = [ALTX509Certificate]()
+                 var matchedRemoteSerials = Set<String>()
+-                
+-                for remoteCert in remoteCerts {
+-                    if let signable = CertificateManager.shared.getSignableCertificate(for: remoteCert.serialNumber) {
+-                        self.saveLocalCertificate(signable)
+-                    } else {
+-                        CertificateManager.shared.saveX509Certificate(remoteCert)
+-                    }
++                // A list refresh only caches public data. It must not export,
++                // reopen, or replace private archives just to merge the list.
++                for remoteCert in remoteCerts where matchedRemoteSerials.insert(remoteCert.serialNumber).inserted {
++                    CertificateManager.shared.saveX509Certificate(remoteCert)
+                     merged.append(remoteCert)
+-                    matchedRemoteSerials.insert(remoteCert.serialNumber)
+                 }
+                 for localCert in localCerts where !matchedRemoteSerials.contains(localCert.serialNumber) {
+                     merged.append(localCert)
+@@ -197,7 +206,7 @@ class CertificatesViewModel: ObservableObject {
+                 self.remoteSerials = matchedRemoteSerials
+                 self.hasFetchedRemote = true
+             } catch {
+-                if isPullToRefresh && !(error is CancellationError) {
++                if self.inventoryID == requestID && isPullToRefresh && !(error is CancellationError) {
+                     self.errorMessage = error.localizedDescription
+                 }
+             }
+@@ -205,154 +214,124 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     func startBulkImport(urls: [URL]) {
+-        self.pendingImports     = urls.map { PendingImport(url: $0, filename: $0.lastPathComponent) }
+-        self.currentImportIndex = 0
+-        self.importSuccessCount = 0
+-        self.importFailedCount  = 0
+-        self.failedImportsList  = []
+-        self.importedSerialsThisBatch = [:]
++        guard pendingImports.isEmpty, !urls.isEmpty else { return }
++        importID = UUID()
++        promptedIndex = nil
++        lastUsedPassword = ""
++        importPasswordInput = ""
++        importNeedsCorrection = false
++        pendingImports = urls.map { PendingImport(url: $0, filename: $0.lastPathComponent) }
++        currentImportIndex = 0
++        importSuccessCount = 0
++        importFailedCount = 0
++        failedImportsList = []
++        importedSerialsThisBatch = [:]
+         processNextImport()
+     }
+-    
+-    func processNextImport() {
+-        guard currentImportIndex < pendingImports.count else {
+-            self.pendingImports = []
+-            self.loadCertificates(presentingViewController: nil)
+-            showImportSummaryAlert()
+-            return
+-        }
+-        
+-        let pending = pendingImports[currentImportIndex]
+-        _ = pending.url.startAccessingSecurityScopedResource()
+-        defer { pending.url.stopAccessingSecurityScopedResource() }
+-        
+-        guard let certData = try? Data(contentsOf: pending.url) else {
+-            failedImportsList.append("\(pending.filename): Read error.")
+-            importFailedCount += 1
+-            currentImportIndex += 1
+-            processNextImport()
+-            return
+-        }
+-        
+-        if let rawCert = ALTX509Certificate(data: certData) {
+-            if isDuplicate(cert: rawCert, importedSerials: importedSerialsThisBatch) {
+-                failedImportsList.append("\(pending.filename): Duplicate certificate (already imported).")
+-                importFailedCount += 1
+-            } else {
+-                CertificateManager.shared.saveX509Certificate(rawCert)
+-                recordSuccessfulImport(serial: rawCert.serialNumber, hasPrivateKey: false, filename: pending.filename)
+-            }
+-            currentImportIndex += 1
+-            processNextImport()
+-            return
+-        }
+-        
+-        if certData.isPKCS12 {
+-            if !lastUsedPassword.isEmpty {
+-                do {
+-                    let altCert = try ALTCertificate(p12Data: certData, password: lastUsedPassword)
+-                    if isDuplicate(cert: altCert, importedSerials: importedSerialsThisBatch) {
+-                        failedImportsList.append("\(pending.filename): Duplicate certificate (already imported).")
+-                        importFailedCount += 1
+-                    } else {
+-                        saveLocalCertificate(altCert)
+-                        recordSuccessfulImport(serial: altCert.serialNumber, hasPrivateKey: true, filename: pending.filename)
+-                    }
+-                    currentImportIndex += 1
+-                    processNextImport()
+-                    return
+-                } catch ALTCertificateError.decryptionFailed {
+-                } catch {
+-                    failedImportsList.append("\(pending.filename): \(error.localizedDescription)")
+-                    importFailedCount += 1
+-                    currentImportIndex += 1
+-                    processNextImport()
+-                    return
+-                }
+-            }
+-            
+-            do {
+-                let altCert = try ALTCertificate(p12Data: certData)
+-                if isDuplicate(cert: altCert, importedSerials: importedSerialsThisBatch) {
+-                    failedImportsList.append("\(pending.filename): Duplicate certificate (already imported).")
+-                    importFailedCount += 1
+-                } else {
+-                    saveLocalCertificate(altCert)
+-                    recordSuccessfulImport(serial: altCert.serialNumber, hasPrivateKey: true, filename: pending.filename)
+-                }
+-                currentImportIndex += 1
+-                processNextImport()
+-                return
+-            } catch ALTCertificateError.decryptionFailed {
+-                DispatchQueue.main.async {
+-                    self.importPasswordInput         = ""
+-                    self.showPasswordPromptForImport = true
+-                }
+-                return
+-            } catch {
+-                failedImportsList.append("\(pending.filename): \(error.localizedDescription)")
+-                importFailedCount += 1
+-                currentImportIndex += 1
+-                processNextImport()
+-                return
+-            }
+-        }
+-        
+-        failedImportsList.append("\(pending.filename): Unsupported certificate or key format.")
++
++    private func recordFailedImport(_ pending: PendingImport, _ reason: String) {
++        failedImportsList.append("\(pending.filename): \(reason)")
+         importFailedCount += 1
+-        currentImportIndex += 1
+-        processNextImport()
+     }
+-    
+-    func submitImportPassword() {
+-        guard currentImportIndex < pendingImports.count else { return }
+-        let pending  = pendingImports[currentImportIndex]
+-        
+-        _ = pending.url.startAccessingSecurityScopedResource()
+-        defer { pending.url.stopAccessingSecurityScopedResource() }
+
+-        guard let certData = try? Data(contentsOf: pending.url) else {
+-            failedImportsList.append("\(pending.filename): Failed to read file data.")
+-            importFailedCount += 1
+-            showPasswordPromptForImport = false
+-            currentImportIndex += 1
+-            processNextImport()
+-            return
++    private func requestImportPassword(retry: Bool) {
++        let batch = importID
++        let index = currentImportIndex
++        importPasswordInput = ""
++        importNeedsCorrection = retry
++        DispatchQueue.main.async {
++            guard self.importID == batch, self.pendingImports.indices.contains(index),
++                  self.currentImportIndex == index else { return }
++            self.promptedIndex = index
++            self.showPasswordPromptForImport = true
+         }
+-        
++    }
++
++    // One file per scope. The next item is opened only after this scope closes.
++    private func importFile(_ pending: PendingImport, supplied: String?) -> Bool {
++        let access = pending.url.startAccessingSecurityScopedResource()
++        defer { if access { pending.url.stopAccessingSecurityScopedResource() } }
++        guard let data = try? Data(contentsOf: pending.url), !data.isEmpty else {
++            recordFailedImport(pending, "Could not read the file.")
++            return true
++        }
++        let duplicate = "Duplicate certificate (already imported)."
+         do {
+-            let altCert = try ALTCertificate(p12Data: certData, password: importPasswordInput)
+-            if isDuplicate(cert: altCert, importedSerials: importedSerialsThisBatch) {
+-                failedImportsList.append("\(pending.filename): Duplicate certificate (already imported).")
+-                importFailedCount += 1
++            if let raw = ALTX509Certificate(data: data) {
++                guard !isDuplicate(cert: raw, importedSerials: importedSerialsThisBatch) else {
++                    recordFailedImport(pending, duplicate)
++                    return true
++                }
++                guard CertificateManager.shared.saveX509Certificate(raw) else { throw Keychain.CertificateStorageError.unavailable }
++                recordSuccessfulImport(serial: raw.serialNumber, hasPrivateKey: false, filename: pending.filename)
++                return true
++            }
++            guard data.isPKCS12 else {
++                recordFailedImport(pending, "Unsupported certificate or key format.")
++                return true
++            }
++            let cert: ALTCertificate
++            if let supplied {
++                cert = try ALTCertificate(p12Data: data, password: supplied)
++            } else if !lastUsedPassword.isEmpty,
++                      let reused = try? ALTCertificate(p12Data: data, password: lastUsedPassword) {
++                cert = reused
+             } else {
+-                saveLocalCertificate(altCert)
+-                recordSuccessfulImport(serial: altCert.serialNumber, hasPrivateKey: true, filename: pending.filename)
++                cert = try ALTCertificate(p12Data: data)
+             }
+-            self.lastUsedPassword = importPasswordInput
+-            self.showPasswordPromptForImport = false
+-            currentImportIndex += 1
+-            processNextImport()
++            let hasKey = !cert.privateKey.isEmpty
++            let existing = hasKey ? isDuplicate(cert: cert, importedSerials: importedSerialsThisBatch)
++                                  : isDuplicate(cert: cert.x509, importedSerials: importedSerialsThisBatch)
++            if existing {
++                recordFailedImport(pending, duplicate)
++            } else {
++                try saveLocalCertificate(cert)
++                recordSuccessfulImport(serial: cert.serialNumber, hasPrivateKey: hasKey, filename: pending.filename)
++            }
++            if let supplied { lastUsedPassword = supplied }
+         } catch ALTCertificateError.decryptionFailed {
+-            self.errorMessage = "Incorrect password for " + pending.filename
++            requestImportPassword(retry: supplied != nil)
++            return false
+         } catch {
+-            self.showPasswordPromptForImport = false
+-            failedImportsList.append("\(pending.filename): \(error.localizedDescription)")
+-            importFailedCount += 1
++            recordFailedImport(pending, error.localizedDescription)
++        }
++        return true
++    }
++
++    private func processNextImport(password: String? = nil) {
++        var input = password
++        while pendingImports.indices.contains(currentImportIndex) {
++            guard importFile(pendingImports[currentImportIndex], supplied: input) else { return }
++            input = nil
+             currentImportIndex += 1
+-            processNextImport()
+         }
++        pendingImports = []
++        lastUsedPassword = ""
++        importPasswordInput = ""
++        importNeedsCorrection = false
++        loadCertificates(presentingViewController: nil)
++        showImportSummaryAlert()
+     }
+-    
++
++    func submitImportPassword() {
++        guard promptedIndex == currentImportIndex, pendingImports.indices.contains(currentImportIndex) else { return }
++        promptedIndex = nil
++        showPasswordPromptForImport = false
++        let input = importPasswordInput
++        importPasswordInput = ""
++        processNextImport(password: input)
++    }
++
+     func cancelImport() {
+-        self.showPasswordPromptForImport = false
+-        let pending = pendingImports[currentImportIndex]
+-        failedImportsList.append("\(pending.filename): Password required but skipped.")
+-        importFailedCount += 1
++        guard promptedIndex == currentImportIndex, pendingImports.indices.contains(currentImportIndex) else { return }
++        promptedIndex = nil
++        importPasswordInput = ""
++        showPasswordPromptForImport = false
++        recordFailedImport(pendingImports[currentImportIndex], "Password required but skipped.")
+         currentImportIndex += 1
+         processNextImport()
+     }
+-    
++
+     private func showImportSummaryAlert() {
+         self.showImportSummary = true
+     }
+@@ -362,11 +341,15 @@ class CertificatesViewModel: ObservableObject {
+         Task { @MainActor in
+             defer { self.isLoading = false }
+             do {
+-                self.session = try await AuthManager.shared.getAuthenticatedSession()
+-                self.team    = try? await AuthManager.shared.getAuthenticatedTeam()
++                let team = try await AuthManager.shared.getAuthenticatedTeam()
++                self.team = team
+                 
+-                let newCert = try await DeveloperPortalProxy.shared.createCertificate(machineName: machineName, type: type)
+-                self.saveLocalCertificate(newCert)
++                let newCert = try await DeveloperPortalProxy.shared.createCertificate(machineName: machineName, type: type, team: team)
++                do { try self.saveLocalCertificate(newCert) }
++                catch {
++                    self.errorMessage = "Apple issued the certificate, but the local save failed. Check Keychain before requesting another."
++                    return
++                }
+                 self.alertMessage = "\(type.displayName) created successfully."
+                 self.showAlert    = true
+                 self.loadCertificates(presentingViewController: presentingViewController)
+@@ -386,10 +369,10 @@ class CertificatesViewModel: ObservableObject {
+         Task { @MainActor in
+             defer { self.isLoading = false }
+             do {
+-                self.session = try await AuthManager.shared.getAuthenticatedSession()
+-                self.team    = try? await AuthManager.shared.getAuthenticatedTeam()
++                let team = try await AuthManager.shared.getAuthenticatedTeam()
++                self.team = team
+                 
+-                let success = try await DeveloperPortalProxy.shared.revokeCertificate(certificate)
++                let success = try await DeveloperPortalProxy.shared.revokeCertificate(certificate, team: team)
+                 if success {
+                     self.remoteSerials.remove(certificate.serialNumber)
+                     if !keepLocal {
+@@ -645,7 +628,7 @@ class CertificatesViewModel: ObservableObject {
+         do {
+             let key = try validateAndFormatPrivateKey(data: data)
+             let signable = ALTCertificate(x509: cert, privateKey: key)
+-            saveLocalCertificate(signable)
++            try saveLocalCertificate(signable)
+             self.loadCertificates(presentingViewController: nil)
+             self.alertMessage = "Successfully added private key to certificate \(cert.name)."
+             self.showAlert    = true
+@@ -655,12 +638,16 @@ class CertificatesViewModel: ObservableObject {
+     }
+     
+     func clearPrivateKey(for cert: ALTX509Certificate) {
+-        CertificateManager.shared.saveX509Certificate(cert)
+-        self.loadCertificates(presentingViewController: nil)
+-        self.alertMessage = "Successfully removed private key from certificate \(cert.name)."
+-        self.showAlert    = true
++        do {
++            try CertificateManager.shared.clearLocalPrivateKey(for: cert)
++            self.loadCertificates(presentingViewController: nil)
++            self.alertMessage = "Removed the key from the local cache. Embedded and backup copies are unchanged."
++            self.showAlert = true
++        } catch {
++            self.errorMessage = error.localizedDescription
++        }
+     }
+-    
++
+     private func recordSuccessfulImport(serial: String, hasPrivateKey: Bool, filename: String) {
+         if let previous = importedSerialsThisBatch[serial] {
+             importSuccessCount -= 1
+diff --git a/SideStore/Views/Settings/Advanced/Certificates/PrivateKeyTextInputView.swift b/SideStore/Views/Settings/Advanced/Certificates/PrivateKeyTextInputView.swift
+index 5e1e86a..42c08ab 100644
+--- a/SideStore/Views/Settings/Advanced/Certificates/PrivateKeyTextInputView.swift
++++ b/SideStore/Views/Settings/Advanced/Certificates/PrivateKeyTextInputView.swift
+@@ -84,7 +84,7 @@ struct PrivateKeyTextInputView: View {
+                             do {
+                                 let formattedKey = try viewModel.validateAndFormatPrivateKey(data: keyData)
+                                 let signableCert = ALTCertificate(x509: cert, privateKey: formattedKey)
+-                                viewModel.saveLocalCertificate(signableCert)
++                                try viewModel.saveLocalCertificate(signableCert)
+                                 viewModel.loadCertificates(presentingViewController: nil)
+                                 showSuccessAlert = true
+                             } catch {

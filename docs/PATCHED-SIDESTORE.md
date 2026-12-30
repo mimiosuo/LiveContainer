@@ -189,3 +189,12 @@ After an in-place update, check the existing containers and Certificate
 Management before trying one refresh. Stop if offered unexpected revocation.
 Use a trusted backup for a missing key. This update cannot recover a lost
 key or fix a failure in the desktop installer's provisioning service.
+
+## Build 3.8.26
+
+See the [current issues and recovery tests](provisioning-and-certificates-3826.md).
+The two recovery patches follow the 3.8.25 patches. They separate Apple
+provisioning failures from provider outages, close interrupted connections,
+check sessions after a wait, verify certificate storage, and limit a failed
+activation retry to the selected certificate. An automatic inventory refresh
+can only cache public data. Key removal still needs explicit confirmation.
