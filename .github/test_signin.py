@@ -40,7 +40,7 @@ def fixture():
     assert "guard interactiveSignIn.begin()" in manager and "defer { interactiveSignIn.end() }" in manager
     assert "guard !submitting" in login and "let password = self.passwordTextField.text," in login
     assert "self.signInCancelled = true" in handler and "self.activeAuthCompletionHandler == nil" in handler
-    assert ".signOut(" not in op and op.index("checkSignInActive(finishing: true)") < op.index("AuthManager.shared.adsid =")
+    assert ".signOut(" not in op and op.index("checkSignInActive(finishing: true)") < op.index("AuthManager.shared.adsid = session.dsid")
     assert flow.count("try await DeveloperPortalProxy.shared.createCertificate(") == 1
 
     def parser(text):

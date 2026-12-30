@@ -55,11 +55,23 @@ enum StoreError: Error { case unavailable }
 final class Storage {
     var values: [String: Data] = [:]
     var unavailable = false
+    var failWrite: String?
+    var ignoreWrite: String?
+    var mutateWrite: String?
+    var writes = 0
     func getData(_ key: String) throws -> Data? {
         if unavailable { throw StoreError.unavailable }
         return values[key]
     }
-    func set(_ data: Data, key: String) throws { values[key] = data }
+    func getString(_ key: String) throws -> String? {
+        try getData(key).flatMap { String(data: $0, encoding: .utf8) }
+    }
+    func set(_ data: Data, key: String) throws {
+        if failWrite == key { throw StoreError.unavailable }
+        if ignoreWrite == key { return }
+        writes += 1
+        values[key] = mutateWrite == key ? Data([77]) : data
+    }
     func remove(_ key: String) throws { values[key] = nil }
 }
 final class TestKeychain {
@@ -148,6 +160,47 @@ func debugLog(_ message: String) {}
         catch StoreError.unavailable {}
         storage.keychain.unavailable = false
         precondition(storage[certificateSerial: "A"] == second)
+        let safe = TestKeychain()
+        try safe.storeSigningArchive(first, serial: "A", activateWith: "A")
+        let initial = safe.keychain.values
+        let firstRead = try safe.readSigningArchive()
+        precondition(firstRead?.data == first && firstRead?.password == "A")
+        try safe.storeSigningArchive(first, serial: "A", activateWith: "A")
+        precondition(safe.keychain.writes == 3)
+        for key in ["importedCert_B", "signingCertificatePassword", "signingCertificate"] {
+            for drop in [false, true] {
+                safe.keychain.failWrite = drop ? nil : key
+                safe.keychain.ignoreWrite = drop ? key : nil
+                do { try safe.storeSigningArchive(second, serial: "B", activateWith: "B"); fatalError() }
+                catch TestKeychain.CertificateStorageError.unavailable {}
+                precondition(safe.keychain.values == initial)
+            }
+        }
+        safe.keychain.ignoreWrite = nil
+        safe.keychain.unavailable = true
+        do { _ = try safe.readSigningArchive(); fatalError() }
+        catch TestKeychain.CertificateStorageError.unavailable {}
+        do { try safe.storeSigningArchive(second, serial: "B", activateWith: "B"); fatalError() }
+        catch TestKeychain.CertificateStorageError.unavailable {}
+        safe.keychain.unavailable = false
+        precondition(safe.keychain.values == initial)
+        try safe.storeSigningArchive(second, serial: "B")
+        for (expected, active) in [(first, first), (second, second)] {
+            do {
+                try safe.replaceLocalArchive(expected, serial: "B", publicData: Data([99]), activeSnapshot: active)
+                fatalError()
+            } catch TestKeychain.CertificateStorageError.changed {}
+            precondition(safe[certificateSerial: "B"] == second)
+        }
+        try safe.replaceLocalArchive(second, serial: "B", publicData: Data([99]), activeSnapshot: first)
+        precondition(safe[certificateSerial: "B"] == Data([99]) && safe.keychain.values["signingCertificate"] == first)
+        safe.keychain.mutateWrite = "signingCertificate"
+        do { try safe.storeSigningArchive(second, serial: "B", activateWith: "B"); fatalError() }
+        catch TestKeychain.CertificateStorageError.incomplete {}
+        precondition(safe.keychain.values["signingCertificate"] == Data([77]))
+        precondition(safe[certificateSerial: "B"] == Data([99]))
+        print("PASS for verified Keychain writes, missing writes, rollback, conflicting edits and explicit clearing")
+
         let cert = ALTCertificate(serialNumber: "Ab", privateKey: second)
         precondition(canSign(cert, requestedSerial: "ab") && !canSign(cert, requestedSerial: "AC"))
         precondition(!canSign(ALTCertificate(serialNumber: "Ab", privateKey: Data()), requestedSerial: "Ab"))
