@@ -1,0 +1,54 @@
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 107eec6..bff949d 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -276,8 +276,9 @@ public extension DeveloperPortal {
+         return AuthSession(account: account, session: session)
+     }
+
+-    private func checkSignInStatus(_ status: [String: any Sendable], operation: String?) throws {
+-        guard let code = responseCode(status), code == -20970 else { return }
++    private func checkSignInStatus(_ status: [String: any Sendable], operation: String?,
++                                   hasSerialHeader: Bool) throws {
++        guard let code = responseCode(status), code == -20970 || code == -29004 else { return }
+         let step: String
+         switch operation {
+         case "init": step = "starting sign-in"
+@@ -285,6 +286,11 @@ public extension DeveloperPortal {
+         case "apptokens": step = "requesting an app session"
+         default: step = "signing in"
+         }
++        if code == -29004 {
++            let detail = hasSerialHeader ? "Serial header included." : "Serial header absent."
++            throw ServerError.underlyingError(code: code, message:
++                "Apple reported an environment mismatch while \(step). \(detail) Pause sign-in attempts.")
++        }
+         throw ServerError.underlyingError(code: code, message:
+             "Apple rejected the request while \(step). The cause is unclear. Avoid repeated attempts.")
+     }
+@@ -324,6 +330,15 @@ public extension DeveloperPortal {
+             "User-Agent": useClientAgent ? clientAgent : h.grandSlam.userAgent,
+             "Connection": "close"
+         ]
++        // Match the existing client profile in the plist. Do not invent a serial
++        // or promote the stock placeholder or malformed text to an HTTP header.
++        let serial = anisetteData.serialNumber
++        let serialField = "X-Apple-I-SRL-NO"
++        if serial != "0", !serial.isEmpty, serial.utf8.allSatisfy({
++            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
++        }) {
++            request.setValue(serial, forHTTPHeaderField: serialField)
++        }
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+
+         let (data, response): (Data, URLResponse)
+@@ -353,7 +368,8 @@ public extension DeveloperPortal {
+             throw ServerError.missingKey(key: "Status", jsonPayload: "")
+         }
+
+-        try checkSignInStatus(status, operation: requestParameters["o"] as? String)
++        try checkSignInStatus(status, operation: requestParameters["o"] as? String,
++                              hasSerialHeader: request.value(forHTTPHeaderField: serialField) != nil)
+         let errorCode = responseCode(status) ?? 0
+         if errorCode != 0 {
+             let errorDesc = status["em"] as? String
