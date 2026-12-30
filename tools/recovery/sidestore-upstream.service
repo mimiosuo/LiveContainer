@@ -1,0 +1,22 @@
+[Unit]
+Description=Read public SideStore-related fixes and release notices
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I /opt/sidestore-watch/watch.py upstream
+StateDirectory=sidestore-upstream
+StateDirectoryMode=0700
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,0 +1,22 @@
+[Unit]
+Description=Read-only SideStore peer and service monitor
+After=tailscaled.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/sidestore-watch.conf
+ExecStart=/usr/bin/python3 -I /opt/sidestore-watch/watch.py monitor
+StateDirectory=sidestore-watch
+StateDirectoryMode=0700
+TimeoutStartSec=45
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

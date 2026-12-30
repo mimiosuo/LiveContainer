@@ -296,3 +296,18 @@ error persists, pause sign-in and record the stage and status only. The
 offline harness covers synthetic HTTP responses, cancellation, delays,
 stale headers, failed storage and retry limits. Apple service availability
 and the on-device result remain external to the tests.
+
+## Build 3.8.30
+
+[Recovery guide](recovery.md) · [Patch workflow](sidepatch.md)
+
+Health Check now separates the saved Apple sign-in, device registration,
+Anisette setup, active signing certificate, pairing and end-to-end remote
+path. An optional share sheet emits only fixed labels and states. It excludes
+addresses, raw errors, credentials, team and device identifiers. A successful
+device check alone cannot determine Apple service availability.
+
+The build applies the complete ordered series, runs the offline tests and
+embeds the exact Git revision as LCSourceCommit before archiving. The IPA
+verifier checks that revision against the build job. The app identifier,
+entitlements, deployment pins and manual broker release process stay the same.

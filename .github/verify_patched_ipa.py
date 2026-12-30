@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify package identity, versions and required integration resources."""
+import os
 import plistlib
 import re
 import sys
@@ -33,7 +34,10 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.29", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.30", "unexpected LiveContainer build")
+            revision = main.get("LCSourceCommit", "")
+            require(re.fullmatch("[0-9a-f]{40}", revision) and
+                    revision == os.environ.get("GITHUB_SHA", revision), "unexpected LiveContainer revision")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
@@ -69,7 +73,8 @@ def verify(path, kind):
                        b"Could not refresh Anisette after verification.",
                        b"Anisette renewal failed before sign-in.",
                        b"On-device Anisette package integrity check failed.",
-                       b"Could not verify the certificate in Keychain."):
+                       b"Could not verify the certificate in Keychain.",
+                       b"SideStore / local checks"):
             require(marker in binary, f"missing SideStore update {marker.decode()}")
         if kind == "input":
             for relative in ("Intents.intentdefinition", "ViewApp.intentdefinition",

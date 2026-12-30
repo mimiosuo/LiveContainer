@@ -1,0 +1,10 @@
+[Unit]
+Description=Save combined SideStore builds to a private, versioned archive
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/sidestore-recovery/archive.py scan %h/Downloads
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=90
+MemoryMax=512M
