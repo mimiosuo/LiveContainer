@@ -1,0 +1,212 @@
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index 3c72f70..8755b8d 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -77,12 +77,13 @@ enum AnisetteProvider {
+ // existing identifier and client settings are fixed for the entire operation.
+ struct AnisetteRenewal {
+     enum Failure: LocalizedError {
+-        case missing, provider, preparation, changed, storage, incomplete
++        case missing, provider, preparation, refresh, changed, storage, incomplete
+         var errorDescription: String? {
+             switch self {
+             case .missing: return "Renewal needs a saved Anisette setup. Check that the device is unlocked."
+             case .provider: return "The selected Anisette provider is unavailable for renewal. Check your settings."
+             case .preparation: return "Anisette renewal failed before sign-in. Your saved setup is unchanged."
++            case .refresh: return "Could not refresh Anisette after verification. The stored setup is unchanged."
+             case .changed: return "Anisette settings changed during sign-in. Stopped to preserve the current setup."
+             case .storage: return "Could not save the renewed setup. Check Keychain access before continuing."
+             case .incomplete: return "Keychain could not confirm the previous setup after a failed save. Check the saved setup before continuing."
+@@ -131,6 +132,7 @@ struct AnisetteRenewal {
+     private let initial: Snapshot
+     private let candidate: Data
+     let data: ALTAnisetteData
++    private let preparedAt: TimeInterval
+
+     // AnisetteKit stores the routing response in its temporary setup directory.
+     // Bind it to that setup so future launches never borrow another route.
+@@ -146,8 +148,8 @@ struct AnisetteRenewal {
+         return routeRecord(route, for: blob) == record ? route : nil
+     }
+
+-    static func prepare() async throws -> AnisetteRenewal {
+-        let initial = try await Snapshot.capture()
++    private static func fetch(_ initial: Snapshot, existing: Data?, route: String?) async throws
++        -> (data: ALTAnisetteData, newAdiBlob: Data?) {
+         guard let identifier = Snapshot.deviceID(initial.identifier) else { throw Failure.missing }
+         try Task.checkCancellation()
+         // The random path is only a temporary file location. Reuse the saved device ID.
+@@ -156,19 +158,45 @@ struct AnisetteRenewal {
+         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+         defer { try? FileManager.default.removeItem(at: scratch) }
+         let isolated = SideSign.AnisetteDataManager(baseDirectory: scratch)
+-        let result: (data: ALTAnisetteData, newAdiBlob: Data?)
++        var headers = initial.headers
++        if let route { headers.routingInfo = route }
+         do {
+-            result = try await isolated.fetchAnisetteData(mode: initial.mode, identifier: identifier,
+-                existingAdiBlob: nil, headers: initial.headers)
++            return try await isolated.fetchAnisetteData(mode: initial.mode, identifier: identifier,
++                existingAdiBlob: existing, headers: headers)
+         } catch {
+             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+-            throw Failure.preparation
++            throw existing == nil ? Failure.preparation : Failure.refresh
+         }
++    }
++
++    static func prepare() async throws -> AnisetteRenewal {
++        let initial = try await Snapshot.capture()
++        let result = try await fetch(initial, existing: nil, route: nil)
+         try Task.checkCancellation()
+         guard let candidate = result.newAdiBlob, !candidate.isEmpty,
+               routeRecord(result.data.routingInfo, for: candidate) != nil else { throw Failure.preparation }
+         guard try await Snapshot.capture() == initial else { throw Failure.changed }
+-        return AnisetteRenewal(initial: initial, candidate: candidate, data: result.data)
++        return AnisetteRenewal(initial: initial, candidate: candidate, data: result.data,
++                               preparedAt: ProcessInfo.processInfo.systemUptime)
++    }
++
++    // Code entry can outlive the short-lived header cache. Reuse this exact
++    // pending setup for the normal post-verification exchange, never reprovision.
++    func resumeAfterCode(_ current: ALTAnisetteData, now: TimeInterval = ProcessInfo.processInfo.systemUptime)
++        async throws -> ALTAnisetteData {
++        try Task.checkCancellation()
++        guard current == data, try await Snapshot.capture() == initial else { throw Failure.changed }
++        let age = now - preparedAt
++        if age >= 0, age < SideSign.Constants.Anisette.remoteCacheDuration { return current }
++        guard !candidate.isEmpty else { throw Failure.refresh }
++        let result = try await Self.fetch(initial, existing: candidate, route: data.routingInfo)
++        try Task.checkCancellation()
++        guard result.newAdiBlob == nil,
++              result.data.deviceID == data.deviceID, result.data.localUserID == data.localUserID,
++              result.data.serialNumber == data.serialNumber, result.data.routingInfo == data.routingInfo,
++              result.data.clientInfo == data.clientInfo, result.data.userAgent == data.userAgent,
++              try await Snapshot.capture() == initial else { throw Failure.changed }
++        return result.data
+     }
+
+     // Only the active, authenticated operation can commit this candidate.
+diff --git a/SideStore/Core/Operations/StandaloneExecutionHandler.swift b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+index be6c7c3..877fee8 100644
+--- a/SideStore/Core/Operations/StandaloneExecutionHandler.swift
++++ b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+@@ -27,6 +27,7 @@ enum RevokeDecision {
+ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisioningHandler, CodeSignValidationHandler {
+     func checkSignInActive(finishing: Bool) async throws
+     @MainActor func takeAnisetteRenewal() -> Bool
++    @MainActor func confirmAppSessionRetry(status: Int) async -> Bool
+     func credentials() async throws -> (String, String)
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision
+@@ -46,4 +47,5 @@ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisi
+
+ extension SignInHandler {
+     @MainActor func takeAnisetteRenewal() -> Bool { false }
++    @MainActor func confirmAppSessionRetry(status: Int) async -> Bool { false }
+ }
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 07a6f53..003ea13 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -176,18 +176,40 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+
+         if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
+         try await handler.checkSignInActive(finishing: false)
+-        let (account, session) = try await AuthManager.shared.signIn(
+-            appleID: appleID,
+-            password: password,
+-            anisetteData: anisetteData,
+-            xcodeVersion: xcodeVersion,
+-            accountRepairHandler: { url, message in
+-                await handler.accountRepair(url: url, message: message)
++        let actions = SideSign.InteractiveSession.Actions(
++            resumeAfterCode: { [weak self] current in
++                guard let self, !self.isCancelled else { throw OperationError.cancelled }
++                try await self.signInHandler.checkSignInActive(finishing: false)
++                let updated: ALTAnisetteData
++                if let renewal {
++                    updated = try await renewal.resumeAfterCode(current)
++                } else {
++                    updated = current
++                }
++                guard !self.isCancelled else { throw OperationError.cancelled }
++                try await self.signInHandler.checkSignInActive(finishing: false)
++                return updated
+             },
+-            verificationHandler: { request in
+-                try await handler.verificationCode(for: request)
++            confirmAppSession: { [weak self] status in
++                guard let self, !self.isCancelled, !Task.isCancelled else { return false }
++                let choice = await self.signInHandler.confirmAppSessionRetry(status: status)
++                return choice && !self.isCancelled && !Task.isCancelled
+             }
+         )
++        let (account, session) = try await SideSign.InteractiveSession.$actions.withValue(actions) {
++            try await AuthManager.shared.signIn(
++                appleID: appleID,
++                password: password,
++                anisetteData: anisetteData,
++                xcodeVersion: xcodeVersion,
++                accountRepairHandler: { url, message in
++                    await handler.accountRepair(url: url, message: message)
++                },
++                verificationHandler: { request in
++                    try await handler.verificationCode(for: request)
++                }
++            )
++        }
+         
+         if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
+         try await handler.checkSignInActive(finishing: true)
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index f6f7280..dd72479 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -198,6 +198,46 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+         }
+     }
+
++    // This prompt owns no password, code or session data. Resolve at most once
++    // even if the operation is cancelled while the alert is on screen.
++    @MainActor private final class SessionChoice {
++        private var reply: CheckedContinuation<Bool, Never>?
++        weak var alert: UIAlertController?
++
++        init(_ reply: CheckedContinuation<Bool, Never>) { self.reply = reply }
++
++        func finish(_ accepted: Bool, dismiss: Bool = false) {
++            guard let reply else { return }
++            self.reply = nil
++            if dismiss { alert?.dismiss(animated: true) }
++            reply.resume(returning: accepted)
++        }
++    }
++
++    @MainActor
++    func confirmAppSessionRetry(status: Int) async -> Bool {
++        // Allow the code-entry alert to dismiss and avoid an immediate repeat.
++        do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return false }
++        guard !signInCancelled, !Task.isCancelled, activeAuthCompletionHandler != nil,
++              let presenter = activePresenter, presenter.viewIfLoaded?.window != nil,
++              presenter.presentedViewController == nil, !presenter.isBeingDismissed else { return false }
++        let accepted: Bool = await withCheckedContinuation { reply in
++            let choice = SessionChoice(reply)
++            let prompt = UIAlertController(
++                title: "App session unavailable",
++                message: "After verification, the app session request returned HTTP \(status). Retry just this request once? Your password and verification code will not be sent again.",
++                preferredStyle: .alert)
++            choice.alert = prompt
++            prompt.addAction(UIAlertAction(title: "Stop", style: .cancel) { _ in choice.finish(false) })
++            prompt.addAction(UIAlertAction(title: "Retry App Session", style: .default) { _ in choice.finish(true) })
++            presenter.present(prompt, animated: true)
++            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
++                choice.finish(false, dismiss: true)
++            }
++        }
++        return accepted && !signInCancelled && !Task.isCancelled && activeAuthCompletionHandler != nil
++    }
++
+     @MainActor
+     private func showErrorRetryAlert(message: String) async throws -> Bool {
+         return try await withCheckedThrowingContinuation { continuation in

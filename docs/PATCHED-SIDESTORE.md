@@ -262,3 +262,37 @@ The offline Swift harness covers the one-use choice, unchanged identifier,
 remote and local providers, cancellation, stale settings, failed writes,
 routing and package checks. It uses synthetic data. Device UI and Apple
 acceptance require separate verification.
+
+## Build 3.8.29
+
+The preceding build got past the environment rejection with an explicit
+renewal. Entering the device code then led to HTTP 503. That particular
+message came from the sign-in exchange after the app treated verification
+as successful. It did not identify which subsequent request failed.
+
+[SideStore #1866](https://github.com/SideStore/SideStore/issues/1866)
+reports HTML 503 responses. An [iloader report](https://github.com/nab138/iloader/issues/971)
+describes 503 during the app-token request after verification. These reports
+cannot establish the failing stage for this device.
+
+- The error now names the operation and distinguishes sign-in after the
+  second factor from the initial exchange. The app displays a wait time
+  for a numeric or standard HTTP-date Retry-After value.
+- On the renewal path the app checks the same saved setup and settings
+  after code entry. When the 30-second cache window has elapsed, it obtains
+  fresh headers using the staged setup. A changed identity or provider
+  stops the operation. No second provisioning is performed.
+- Only a post-verification app-session response with HTTP 502, 503 or 504
+  from the expected endpoint and no Retry-After can offer **Retry App
+  Session**. The prompt expires in 30 seconds. A tap repeats only that
+  request once in the current session. A rate limit, connection error or
+  rejection stops the operation. Password and code submissions remain
+  outside the retry path.
+- Session lifetime logging no longer converts arbitrary server numbers to
+  integers. Invalid numeric lifetimes return an error.
+
+A failed renewal still leaves the previously saved setup in place. If an
+error persists, pause sign-in and record the stage and status only. The
+offline harness covers synthetic HTTP responses, cancellation, delays,
+stale headers, failed storage and retry limits. Apple service availability
+and the on-device result remain external to the tests.

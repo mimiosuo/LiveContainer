@@ -73,6 +73,9 @@ jobs:
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-signin-environment.patch"
           git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-oda-integrity.patch"
           git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-anisette-renewal.patch"
+          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-session-outage.patch"
+          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-verification-session.patch"
+          python3 .github/test_session_outage.py
           python3 .github/test_anisette_renewal.py
           python3 .github/test_provision_recovery.py
           python3 .github/test_certificate_recovery.py

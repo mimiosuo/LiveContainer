@@ -1,0 +1,158 @@
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index bff949d..5313e2c 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -14,6 +14,81 @@ private enum VerificationState {
+     @TaskLocal static var handled = false
+ }
+
++// Scoped to a single foreground submission. Background requests have no UI actions.
++public enum InteractiveSession {
++    public struct Actions: Sendable {
++        let resumeAfterCode: @Sendable (AnisetteData) async throws -> AnisetteData
++        let confirmAppSession: @Sendable (Int) async -> Bool
++
++        public init(resumeAfterCode: @escaping @Sendable (AnisetteData) async throws -> AnisetteData,
++                    confirmAppSession: @escaping @Sendable (Int) async -> Bool) {
++            self.resumeAfterCode = resumeAfterCode
++            self.confirmAppSession = confirmAppSession
++        }
++    }
++
++    @TaskLocal public static var actions: Actions?
++}
++
++private enum SignInTransport {
++    static func delayHint(_ value: String?, now: Date) -> String {
++        guard let value else { return "Try later." }
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        let seconds: Int
++        if let n = Int(trimmed), n >= 0 {
++            seconds = n
++        } else {
++            let formatter = DateFormatter()
++            formatter.locale = Locale(identifier: "en_US_POSIX")
++            formatter.timeZone = TimeZone(secondsFromGMT: 0)
++            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
++            guard let date = formatter.date(from: trimmed) else { return "Try later." }
++            let interval = date.timeIntervalSince(now).rounded(.up)
++            guard let n = Int(exactly: interval), n > 0 else { return "Try later." }
++            seconds = n
++        }
++        guard seconds > 0 else { return "Try later." }
++        return "Wait at least \(seconds) seconds."
++    }
++
++    static func perform(operation: String?, afterCode: Bool,
++                        send: () async throws -> (Data, URLResponse)) async throws -> (Data, URLResponse) {
++        try Task.checkCancellation()
++        var result = try await send()
++        try Task.checkCancellation()
++        var retried = false
++        // Only a user-confirmed app-session POST can be repeated. Never replay a
++        // password exchange, a code, an unknown transport outcome or a rate limit.
++        if afterCode, operation == "apptokens",
++           let first = result.1 as? HTTPURLResponse,
++           first.url == Constants.URLs.grandSlamAuth,
++           [502, 503, 504].contains(first.statusCode),
++           first.value(forHTTPHeaderField: "Retry-After") == nil,
++           let actions = InteractiveSession.actions {
++            let confirmed = await actions.confirmAppSession(first.statusCode)
++            try Task.checkCancellation()
++            if confirmed {
++                retried = true
++                result = try await send()
++                try Task.checkCancellation()
++            }
++        }
++
++        guard let http = result.1 as? HTTPURLResponse,
++              http.statusCode == 429 || (500...599).contains(http.statusCode) else { return result }
++        let stage: String
++        switch operation {
++        case "init": stage = afterCode ? "restarting sign-in after verification" : "starting sign-in"
++        case "complete": stage = afterCode ? "completing sign-in after verification" : "completing sign-in"
++        case "apptokens": stage = retried ? "retrying the app session" : "requesting the app session"
++        default: stage = "signing in"
++        }
++        let delay = delayHint(http.value(forHTTPHeaderField: "Retry-After"), now: Date())
++        let title = http.statusCode == 429 ? "Apple sign-in is rate limited" : "Service unavailable"
++        throw ServerError.underlyingError(code: http.statusCode, message: "\(title) while \(stage). \(delay)")
++    }
++}
++
+ public extension DeveloperPortal {
+
+     func authenticate(appleID unsanitizedAppleID: String,
+@@ -193,11 +268,19 @@ public extension DeveloperPortal {
+                     verificationHandler: verificationHandler,
+                     codeAlreadySent: pushedCode
+                 )
++                try Task.checkCancellation()
++                let resumedData: AnisetteData
++                if let actions = InteractiveSession.actions {
++                    resumedData = try await actions.resumeAfterCode(anisetteData)
++                } else {
++                    resumedData = anisetteData
++                }
++                try Task.checkCancellation()
+                 return try await VerificationState.$handled.withValue(true) {
+                     try await authenticate(
+                         appleID: unsanitizedAppleID,
+                         password: password,
+-                        anisetteData: anisetteData,
++                        anisetteData: resumedData,
+                         xcodeVersion: xcodeVersion,
+                         machinePassword: machinePassword,
+                         accountRepairHandler: accountRepairHandler,
+@@ -341,23 +424,13 @@ public extension DeveloperPortal {
+         }
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+
+-        let (data, response): (Data, URLResponse)
+-        do {
+-            (data, response) = try await session.data(for: request)
+-        } catch {
+-            debugLog("[SideSign] Sign-in transport failed.")
+-            throw error
++        let (data, response) = try await SignInTransport.perform(
++            operation: requestParameters["o"] as? String, afterCode: VerificationState.handled
++        ) {
++            try await session.data(for: request)
+         }
++        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+-        let httpResponse = response as? HTTPURLResponse
+-        let statusCode = httpResponse?.statusCode ?? 0
+-
+-        if statusCode == 429 || (500...599).contains(statusCode) {
+-            let message = statusCode == 429
+-                ? "Apple sign-in is rate limited. Wait before trying again."
+-                : "Apple sign-in is temporarily unavailable. Try again later."
+-            throw ServerError.underlyingError(code: statusCode, message: message)
+-        }
+         // Never put an unparsed response or account payload into an alert or log.
+         guard !data.isEmpty, let responseDictionary = parsePlistOrJSON(data) else {
+             throw ServerError.badServerResponse(reason: "Unreadable sign-in response (HTTP \(statusCode))", jsonPayload: "")
+@@ -454,17 +527,11 @@ public extension DeveloperPortal {
+             timeToLive = parsed.timeIntervalSince(now)
+         }
+
+-        let ttlDesc: String
+-        if let ttl = timeToLive {
+-            let days = Int(ttl / 86400)
+-            let hours = Int((ttl.truncatingRemainder(dividingBy: 86400)) / 3600)
+-            ttlDesc = "\(days)d \(hours)h (\(Int(ttl))s)"
+-        } else {
+-            ttlDesc = "unspecified"
++        // Avoid trapping on a non-finite or out-of-range conversion in logging.
++        if let ttl = timeToLive, !ttl.isFinite || Int(exactly: ttl.rounded(.towardZero)) == nil {
++            throw ServerError.badServerResponse(reason: "Invalid app-session lifetime.", jsonPayload: "")
+         }
+-
+-        let expiryDesc = expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "unspecified"
+-        debugLog("[SideSign] Successfully obtained auth token for app: \(app) (TTL: \(ttlDesc), Expiry: \(expiryDesc))")
++        debugLog("[SideSign] App session received.")
+         return FetchedAuthToken(token: authToken, creationDate: now, expirationDate: expirationDate, timeToLive: timeToLive)
+     }
+

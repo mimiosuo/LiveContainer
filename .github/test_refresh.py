@@ -24,7 +24,7 @@ def fixture():
     decoder = excerpt(sign / "Anisette/RemoteAnisetteDataProvider.swift",
                       "private static func decodeHeaders(", "public func startProvision(")
     status = excerpt(sign / "DeveloperPortal/Authentication.swift",
-                     "if statusCode == 429 ||", "// Never put an unparsed response")
+                     "public enum InteractiveSession {", "public extension DeveloperPortal {")
     return r"""
 import Foundation
 
@@ -120,21 +120,30 @@ enum AnisetteError: Error {
 }
 struct AnisetteDataResponse { let from: [String: String] }
 enum ServerError: Error { case underlyingError(code: Int, message: String) }
+enum Constants {
+    enum URLs { static let grandSlamAuth = URL(string: "https://example.invalid/login")! }
+}
+public struct AnisetteData: Sendable {}
+""" + status + r"""
 enum Network {
 """ + decoder + r"""
-    static func check(_ statusCode: Int) throws {
-""" + status + r"""
+    static func check(_ code: Int) async throws {
+        let response = HTTPURLResponse(url: Constants.URLs.grandSlamAuth, statusCode: code,
+                                       httpVersion: nil, headerFields: nil)!
+        _ = try await SignInTransport.perform(operation: "init", afterCode: false) {
+            (Data(), response)
+        }
     }
-    static func test() throws {
+    static func test() async throws {
         for code in [429, 502, 503] {
-            do { try check(code); fatalError() }
+            do { try await check(code); fatalError() }
             catch ServerError.underlyingError(let actual, _) { precondition(actual == code) }
             do { _ = try decodeHeaders(Data("secret".utf8), status: code); fatalError() }
             catch AnisetteError.badServerResponse(let actual, let body) {
                 precondition(code == actual && !body.contains("secret"))
             }
         }
-        try check(200)
+        try await check(200)
         do { _ = try decodeHeaders(Data("<html>".utf8), status: 200); fatalError() }
         catch AnisetteError.invalidAnisetteData {}
         let valid = try decodeHeaders(Data("{\"x\":\"ok\"}".utf8), status: 200)
@@ -143,7 +152,7 @@ enum Network {
 }
 @main struct Regression {
     static func main() async throws {
-        try Network.test()
+        try await Network.test()
         CertificateList(key: false).test()
         CertificateList(key: true).test()
         let main = ALTProvisioningProfile(7), widget = ALTProvisioningProfile(5)
