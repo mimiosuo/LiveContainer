@@ -1,0 +1,435 @@
+diff --git a/AltStore/Authentication/AuthenticationViewController.swift b/AltStore/Authentication/AuthenticationViewController.swift
+index 361fd41..a962d05 100644
+--- a/AltStore/Authentication/AuthenticationViewController.swift
++++ b/AltStore/Authentication/AuthenticationViewController.swift
+@@ -18,8 +18,41 @@ final class AuthenticationViewController: UIViewController
+     private weak var toastView: ToastView?
+     private var submitting = false
+
++    // The choice is local to this screen and consumed by just one submission.
++    var offersAnisetteRenewal = false
++    private var renewNextSignIn = false
++
++    @objc private func chooseAnisetteSetup() {
++        guard !submitting, presentedViewController == nil else { return }
++        if renewNextSignIn {
++            _ = takeAnisetteRenewal()
++            return
++        }
++        let mode = UserDefaults.standard.useOnDeviceAnisette ? "on-device provider" : "selected server"
++        let prompt = UIAlertController(
++            title: "Renew Anisette once?",
++            message: "On the next sign-in, request fresh setup data with your current device ID and \(mode). Keep the saved setup until sign-in succeeds. This does not reset certificates. Tap Renewal On to cancel.",
++            preferredStyle: .alert)
++        prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
++        prompt.addAction(UIAlertAction(title: "Renew Once", style: .default) { [weak self] _ in
++            guard let self, !self.submitting else { return }
++            self.renewNextSignIn = true
++            self.navigationItem.rightBarButtonItem?.title = "Renewal On"
++        })
++        present(prompt, animated: true)
++    }
++
++    func takeAnisetteRenewal() -> Bool {
++        guard renewNextSignIn else { return false }
++        renewNextSignIn = false
++        navigationItem.rightBarButtonItem?.title = "Renew Anisette"
++        return true
++    }
++
+     private func allowAnotherSubmission() {
+         submitting = false
++        navigationItem.leftBarButtonItem?.isEnabled = true
++        navigationItem.rightBarButtonItem?.isEnabled = true
+         signInButton.isIndicatingActivity = false
+         update()
+     }
+@@ -37,6 +70,13 @@ final class AuthenticationViewController: UIViewController
+     override func viewDidLoad()
+     {
+         super.viewDidLoad()
++
++        #if os(iOS)
++        if offersAnisetteRenewal {
++            navigationItem.rightBarButtonItem = UIBarButtonItem(
++                title: "Renew Anisette", style: .plain, target: self, action: #selector(chooseAnisetteSetup))
++        }
++        #endif
+         
+         // fetch anisette servers asap when loading Auth Screen (if list is empty)
+         Task {
+@@ -168,6 +208,7 @@ private extension AuthenticationViewController
+         guard !submitting, let authenticationHandler,
+               let (emailAddress, password) = self.validate() else { return }
+         submitting = true
++        navigationItem.rightBarButtonItem?.isEnabled = false
+         update()
+         
+         self.appleIDTextField.resignFirstResponder()
+diff --git a/AltStore/Core/Components/Keychain.swift b/AltStore/Core/Components/Keychain.swift
+index 8430667..9036c70 100644
+--- a/AltStore/Core/Components/Keychain.swift
++++ b/AltStore/Core/Components/Keychain.swift
+@@ -76,11 +76,49 @@ public class Keychain
+     @KeychainItem(key: "signingCertificateSerialNumber")
+     public var signingCertificateSerialNumber: String?
+     
+-    @KeychainItem(key: "identifier")
+-    public var identifier: String?
+-    
+-    @KeychainItem(key: "adiPb")
+-    public var adiPb: String?
++    private let setupLock = NSLock()
++    @KeychainItem(key: "identifier") private var storedIdentifier: String?
++    @KeychainItem(key: "adiPb") private var storedProvision: String?
++    @KeychainItem(key: "adiRouteV1") private var storedRoute: String?
++
++    public var identifier: String? {
++        get { setupLock.lock(); defer { setupLock.unlock() }; return storedIdentifier }
++        set { setupLock.lock(); defer { setupLock.unlock() }; storedIdentifier = newValue }
++    }
++
++    public var adiPb: String? {
++        get { setupLock.lock(); defer { setupLock.unlock() }; return storedProvision }
++        set {
++            setupLock.lock()
++            defer { setupLock.unlock() }
++            storedProvision = newValue
++            if newValue == nil { storedRoute = nil }
++        }
++    }
++
++    var provisionRoute: String? {
++        setupLock.lock()
++        defer { setupLock.unlock() }
++        return storedRoute
++    }
++
++    func replaceProvision(identifier: String, previous: String, candidate: String, route: String) throws {
++        setupLock.lock()
++        defer { setupLock.unlock() }
++        guard !identifier.isEmpty, !previous.isEmpty, !candidate.isEmpty, !route.isEmpty,
++              storedIdentifier == identifier, storedProvision == previous else {
++            throw AnisetteRenewal.Failure.changed
++        }
++        // The route is bound to the candidate. A reader with the old blob
++        // cannot apply it, even if the second write has to be rolled back.
++        do {
++            try writeVerifiedItems([("adiRouteV1", Data(route.utf8)), ("adiPb", Data(candidate.utf8))])
++        } catch CertificateStorageError.incomplete {
++            throw AnisetteRenewal.Failure.incomplete
++        } catch {
++            throw AnisetteRenewal.Failure.storage
++        }
++    }
+
+     @KeychainItem(key: "deviceUDID")
+     public var deviceUDID: String?
+@@ -104,9 +142,9 @@ public class Keychain
+         }
+     }
+
+-    // Call with certificateWriteLock held. Keychain has no multi-item transaction.
++    // Call with the matching setup or certificate lock held. Keychain has no multi-item transaction.
+     // Read every old value first, then verify changes and roll back only our writes.
+-    private func writeCertificates(_ items: [(String, Data)]) throws {
++    private func writeVerifiedItems(_ items: [(String, Data)]) throws {
+         var changed: [(key: String, previous: Data?, proposed: Data)] = []
+         do {
+             let previous = try items.map { try keychain.getData($0.0) }
+@@ -156,7 +194,7 @@ public class Keychain
+             entries.append(("signingCertificatePassword", Data(password.utf8)))
+             entries.append(("signingCertificate", data))
+         }
+-        try writeCertificates(entries)
++        try writeVerifiedItems(entries)
+     }
+
+     // Only the explicit, confirmed Clear Key action can enter this path.
+@@ -169,7 +207,7 @@ public class Keychain
+               try keychain.getData("signingCertificate") == activeSnapshot else {
+             throw CertificateStorageError.changed
+         }
+-        try writeCertificates([(key, publicData)])
++        try writeVerifiedItems([(key, publicData)])
+     }
+
+     // Remote inventory reads must never replace a saved signing archive with
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..6709f6b 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -153,7 +153,7 @@ public actor AnisetteConfigManager {
+         )
+     }
+
+-    public func makeRequestHeaders() -> AnisetteRequestHeaders {
++    public func makeRequestHeaders(forSavedBlob blob: Data? = nil) -> AnisetteRequestHeaders {
+         let config = loadConfig()
+         return AnisetteRequestHeaders().with {
+             $0.clientInfo = config.clientInfo.isEmpty ? AppConstants.Anisette.defaultClientInfo : config.clientInfo
+@@ -163,7 +163,11 @@ public actor AnisetteConfigManager {
+             if let loc = config.customLocale, !loc.isEmpty { $0.locale = loc }
+             if let tz = config.customTimeZone, !tz.isEmpty { $0.timeZone = tz }
+             if let serial = config.customSerialNumber, !serial.isEmpty { $0.serialNumber = serial }
+-            if let routing = config.customRoutingInfo, !routing.isEmpty { $0.routingInfo = routing }
++            if let routing = config.customRoutingInfo, !routing.isEmpty {
++                $0.routingInfo = routing
++            } else if let blob, let route = Keychain.shared.provisionRoute {
++                $0.routingInfo = AnisetteRenewal.savedRoute(route, for: blob)
++            }
+         }
+     }
+
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index a082c78..3c72f70 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -7,6 +7,8 @@
+ //
+
+ import Foundation
++import CryptoKit
++import struct AnisetteKit.AnisetteRequestHeaders
+ import SideSign
+
+ enum AnisetteProvider {
+@@ -33,7 +35,7 @@ enum AnisetteProvider {
+         let provider = SideSign.AnisetteDataManager.shared
+         let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+         let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
++        let headers = await AnisetteConfigManager.shared.makeRequestHeaders(forSavedBlob: existingBlob)
+
+         let (anisetteData, newAdiBlob) = try await provider.fetchAnisetteDataWithFailover(
+             servers: UserDefaults.standard.disableAnisetteRotation ? [servers[startIndex]] : servers,
+@@ -70,3 +72,112 @@ enum AnisetteProvider {
+         return anisetteData
+     }
+ }
++
++// A renewal belongs to one interactive submission. The selected provider,
++// existing identifier and client settings are fixed for the entire operation.
++struct AnisetteRenewal {
++    enum Failure: LocalizedError {
++        case missing, provider, preparation, changed, storage, incomplete
++        var errorDescription: String? {
++            switch self {
++            case .missing: return "Renewal needs a saved Anisette setup. Check that the device is unlocked."
++            case .provider: return "The selected Anisette provider is unavailable for renewal. Check your settings."
++            case .preparation: return "Anisette renewal failed before sign-in. Your saved setup is unchanged."
++            case .changed: return "Anisette settings changed during sign-in. Stopped to preserve the current setup."
++            case .storage: return "Could not save the renewed setup. Check Keychain access before continuing."
++            case .incomplete: return "Keychain could not confirm the previous setup after a failed save. Check the saved setup before continuing."
++            }
++        }
++    }
++
++    struct Snapshot: Equatable {
++        let identifier: String
++        let previous: String
++        let headers: AnisetteRequestHeaders
++        let mode: SideSign.AnisetteMode
++
++        static func capture() async throws -> Snapshot {
++            let config = AnisetteConfigManager.shared
++            let headers = await config.makeRequestHeaders()
++            let mode: SideSign.AnisetteMode
++            let defaults = UserDefaults.standard
++            if defaults.useOnDeviceAnisette {
++                guard let dir = OnDeviceAnisetteManager.shared.librariesDirectory,
++                      SideSign.AnisetteDataManager.validateLibrariesExist(at: dir) else {
++                    throw Failure.provider
++                }
++                mode = .localODA(libsDir: dir)
++            } else {
++                let active = await AnisetteServersManager.shared.getActiveServerURLs()
++                let selected = defaults.menuAnisetteURL
++                guard active.contains(selected), let url = URL(string: selected),
++                      url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
++                      url.user == nil, url.password == nil else { throw Failure.provider }
++                mode = .remote(server: url)
++            }
++            guard let identifier = config.anisetteIdentifier, deviceID(identifier) != nil,
++                  let previous = config.anisetteAdiBlob,
++                  let decoded = Data(base64Encoded: previous), !decoded.isEmpty else { throw Failure.missing }
++            return Snapshot(identifier: identifier, previous: previous, headers: headers, mode: mode)
++        }
++
++        static func deviceID(_ stored: String) -> UUID? {
++            if let value = UUID(uuidString: stored) { return value }
++            guard let bytes = Data(base64Encoded: stored), bytes.count == 16 else { return nil }
++            return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
++        }
++    }
++
++    private let initial: Snapshot
++    private let candidate: Data
++    let data: ALTAnisetteData
++
++    // AnisetteKit stores the routing response in its temporary setup directory.
++    // Bind it to that setup so future launches never borrow another route.
++    static func routeRecord(_ route: String, for blob: Data) -> String? {
++        guard !blob.isEmpty, !route.isEmpty, route.utf8.count <= 20,
++              route.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
++        return Data(SHA256.hash(data: blob)).base64EncodedString() + ":" + route
++    }
++
++    static func savedRoute(_ record: String, for blob: Data) -> String? {
++        guard let last = record.split(separator: ":", omittingEmptySubsequences: false).last else { return nil }
++        let route = String(last)
++        return routeRecord(route, for: blob) == record ? route : nil
++    }
++
++    static func prepare() async throws -> AnisetteRenewal {
++        let initial = try await Snapshot.capture()
++        guard let identifier = Snapshot.deviceID(initial.identifier) else { throw Failure.missing }
++        try Task.checkCancellation()
++        // The random path is only a temporary file location. Reuse the saved device ID.
++        let scratch = FileManager.default.temporaryDirectory
++            .appendingPathComponent("anisette-renew-" + UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
++        defer { try? FileManager.default.removeItem(at: scratch) }
++        let isolated = SideSign.AnisetteDataManager(baseDirectory: scratch)
++        let result: (data: ALTAnisetteData, newAdiBlob: Data?)
++        do {
++            result = try await isolated.fetchAnisetteData(mode: initial.mode, identifier: identifier,
++                existingAdiBlob: nil, headers: initial.headers)
++        } catch {
++            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
++            throw Failure.preparation
++        }
++        try Task.checkCancellation()
++        guard let candidate = result.newAdiBlob, !candidate.isEmpty,
++              routeRecord(result.data.routingInfo, for: candidate) != nil else { throw Failure.preparation }
++        guard try await Snapshot.capture() == initial else { throw Failure.changed }
++        return AnisetteRenewal(initial: initial, candidate: candidate, data: result.data)
++    }
++
++    // Only the active, authenticated operation can commit this candidate.
++    func commit() async throws {
++        guard try await Snapshot.capture() == initial,
++              let record = Self.routeRecord(data.routingInfo, for: candidate) else { throw Failure.changed }
++        try Task.checkCancellation()
++        try Keychain.shared.replaceProvision(identifier: initial.identifier, previous: initial.previous,
++            candidate: candidate.base64EncodedString(), route: record)
++        SideSign.AnisetteDataManager.shared.clearCache()
++    }
++}
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc650..312c00f 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -58,7 +58,7 @@ public actor OnDeviceAnisetteManager {
+             debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb in Keychain -> local in-memory provisioning will be performed")
+         }
+
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
++        let headers = await AnisetteConfigManager.shared.makeRequestHeaders(forSavedBlob: existingAdiPbData)
+
+         let sourceURLString = UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList
+         let sourceURL = URL(string: sourceURLString) ?? AppConstants.Anisette.defaultODAMetadataURL
+diff --git a/SideStore/Core/Operations/StandaloneExecutionHandler.swift b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+index 8b3ffe1..be6c7c3 100644
+--- a/SideStore/Core/Operations/StandaloneExecutionHandler.swift
++++ b/SideStore/Core/Operations/StandaloneExecutionHandler.swift
+@@ -26,6 +26,7 @@ enum RevokeDecision {
+
+ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisioningHandler, CodeSignValidationHandler {
+     func checkSignInActive(finishing: Bool) async throws
++    @MainActor func takeAnisetteRenewal() -> Bool
+     func credentials() async throws -> (String, String)
+     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse
+     func accountRepair(url: URL, message: String) async -> AccountRepairDecision
+@@ -43,3 +44,6 @@ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisi
+     func complete() async
+ }
+
++extension SignInHandler {
++    @MainActor func takeAnisetteRenewal() -> Bool { false }
++}
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 5a334eb..07a6f53 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -126,8 +126,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+             let (appleID, password) = try await handler.credentials()
+             if self.isCancelled { throw OperationError.cancelled }
+             
++            let renew = await handler.takeAnisetteRenewal()
+             do {
+-                let (account, session) = try await self.signIn(appleID: appleID, password: password)
++                let (account, session) = try await self.signIn(appleID: appleID, password: password, renew: renew)
+                 self.debugLog("[SignInOperation] authenticationLoop: signIn succeeded.")
+                 
+                 await handler.handleSignInResult(.success((account, session)))
+@@ -144,16 +145,32 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+                     SideSign.AnisetteDataManager.shared.clearCache()
+                 }
+                 self.debugLog("[SignInOperation] Waiting for a new user submission.")
+-                await handler.handleSignInResult(.failure(error))
++                if renew, let failure = error as? SideSign.ServerError,
++                   case .underlyingError(-29004, let message) = failure {
++                    await handler.handleSignInResult(.failure(SideSign.ServerError.underlyingError(
++                        code: -29004, message: "Fresh setup rejected. Stored setup retained. " + message)))
++                } else {
++                    await handler.handleSignInResult(.failure(error))
++                }
+             }
+         }
+     }
+     
+-    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
++    private func signIn(appleID: String, password: String, renew: Bool) async throws -> (ALTAccount, ALTAppleAPISession) {
+         self.appleIDEmailAddress = appleID
+         
+-        let anisetteData = try await self.getAnisetteData()
+         let handler = self.signInHandler
++        try await handler.checkSignInActive(finishing: false)
++        let renewal: AnisetteRenewal?
++        let anisetteData: ALTAnisetteData
++        if renew {
++            let staged = try await AnisetteRenewal.prepare()
++            renewal = staged
++            anisetteData = staged.data
++        } else {
++            renewal = nil
++            anisetteData = try await self.getAnisetteData()
++        }
+         
+         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+
+@@ -174,6 +191,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+         
+         if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
+         try await handler.checkSignInActive(finishing: true)
++        if let renewal {
++            try await renewal.commit()
++        }
+         AuthManager.shared.adsid = session.dsid
+         AuthManager.shared.xcodeToken = session.authToken
+         AuthManager.shared.currentAppleID = appleID
+diff --git a/SideStore/Handlers/SignInFlowHandler.swift b/SideStore/Handlers/SignInFlowHandler.swift
+index f6f9d7c..f6f7280 100644
+--- a/SideStore/Handlers/SignInFlowHandler.swift
++++ b/SideStore/Handlers/SignInFlowHandler.swift
+@@ -15,6 +15,11 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+     private weak var presentedAuthVC: AuthenticationViewController?
+     private var signInCancelled = false
+
++    @MainActor
++    func takeAnisetteRenewal() -> Bool {
++        presentedAuthVC?.takeAnisetteRenewal() ?? false
++    }
++
+     @MainActor
+     func checkSignInActive(finishing: Bool) async throws {
+         guard !signInCancelled else { throw OperationError.cancelled }
+@@ -69,6 +74,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
+             
+             let storyboard = UIStoryboard(name: "Authentication", bundle: nil)
+             let authVC = storyboard.instantiateViewController(withIdentifier: "authenticationViewController") as! AuthenticationViewController
++            authVC.offersAnisetteRenewal = true
+             self.presentedAuthVC = authVC
+             
+             authVC.authenticationHandler = { [weak self] (appleID, password, completionHandler) in

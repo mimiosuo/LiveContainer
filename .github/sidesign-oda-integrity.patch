@@ -1,0 +1,35 @@
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index bc41f79..31530a8 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -702,12 +702,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
+
+         let zipData = try await resolveZipData(from: oda)
+
+-        if let expectedSHA = oda.sha256, !expectedSHA.isEmpty {
+-            let zipSHA = computeSHA256(data: zipData)
+-            if zipSHA.caseInsensitiveCompare(expectedSHA) != .orderedSame {
+-                debugLog("[AnisetteDataManager] SHA-256 mismatch (expected: \(expectedSHA), actual: \(zipSHA)). Proceeding with extraction.")
+-            }
+-        }
++        try validatePackage(zipData, expected: oda.sha256)
+
+         let tempZipURL = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
+         try zipData.write(to: tempZipURL, options: .atomic)
+@@ -785,6 +780,16 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         throw AnisetteError.providerNotReady("ADI shared libraries missing locally at: \(libDir.path)")
+     }
+
++    private func validatePackage(_ data: Data, expected: String?) throws {
++        guard let expected else { return }
++        let value = expected.trimmingCharacters(in: .whitespacesAndNewlines)
++        let actual = computeSHA256(data: data)
++        guard value.count == 64, value.caseInsensitiveCompare(actual) == .orderedSame else {
++            // Do not surface arbitrary server text or extract a mismatched archive.
++            throw AnisetteError.downloadFailed("On-device Anisette package integrity check failed.")
++        }
++    }
++
+     private func computeSHA256(data: Data) -> String {
+         let digest = SHA256.hash(data: data)
+         return digest.map { String(format: "%02x", $0) }.joined()

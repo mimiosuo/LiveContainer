@@ -222,3 +222,43 @@ and header redaction, then checks the new message in both archives.
 A successful build cannot confirm service acceptance. Keep the existing
 settings during the first device test. If the error repeats, report just
 the stage, header presence and error number. Avoid repeated submissions.
+
+## Build 3.8.28
+
+Build 3.8.27 reached the first GrandSlam request with the serial header
+present and still received -29004. This happens before the password proof
+or certificate provisioning. A settings change can leave the existing
+Anisette setup in use. Whether this caused the rejection is unknown.
+
+The [iloader dependency change](https://github.com/nab138/isideload/commit/629759e29850991b7af3874f7d3ea26a006b0b4f)
+uses a new storage key. The [LiveContainer SideStore change](https://github.com/LiveContainer/SideStore/commit/41ced8cb3cad5d4499017b536a99a86bd9a80a9b)
+keeps new setup data after successful sign-in. This fork gives the choice
+to the person signing in.
+
+1. On the iOS sign-in screen tap **Renew Anisette** and **Renew Once**.
+   The button changes to **Renewal On**. Tap it again to cancel.
+2. Submit the form once. Opening the prompt sends no credentials. Renewal
+   requires saved setup data and uses the existing identifier, client
+   settings and active HTTPS provider or installed on-device libraries.
+3. If Apple rejects the request, pause attempts. Record the stage and
+   code only. The temporary setup is discarded. A successful account
+   response and a final settings check are required before saving.
+
+Each submission consumes the choice. This path makes one provisioning
+request sequence with no automatic provider changes, generated device
+identifiers or retries on rejection. Closing the form discards the choice.
+Separate scratch storage keeps temporary provisioning files isolated.
+The renewed routing value is bound to the corresponding saved setup.
+An explicit routing override still takes priority. Checked Keychain writes
+use best-effort rollback. Keychain does not provide a multi-item transaction.
+Remote service state is outside the app's control. Ordinary sign-in retains
+the existing behavior.
+
+On-device package downloads now stop before extraction if a supplied
+SHA-256 value is empty, malformed or mismatched. Sources with no checksum
+retain existing behavior. Cached libraries are outside this download check.
+
+The offline Swift harness covers the one-use choice, unchanged identifier,
+remote and local providers, cancellation, stale settings, failed writes,
+routing and package checks. It uses synthetic data. Device UI and Apple
+acceptance require separate verification.
