@@ -32,6 +32,8 @@ def fixture():
     # Wiring checks complement the executable cases below. They do not execute UIKit.
     assert "prettyJSONString(" not in auth and "verboseLog(" not in auth
     assert "try checkSignInStatus(status, operation:" in auth
+    assert "hasSerialHeader: request.value(forHTTPHeaderField: serialField) != nil" in auth
+    assert "code == -20970 || code == -29004" in op
     assert auth.count("try checkVerificationService(statusCode)") == 3
     assert auth.count("return .retry(") == 1
     assert "guard !VerificationState.handled" in auth and "VerificationState.$handled.withValue(true)" in auth
@@ -132,15 +134,30 @@ struct Before {
         }
         for (stage, hint) in [("init", "starting"), ("complete", "completing"),
                               ("apptokens", "session"), ("private-marker", "signing in")] {
-            do { try checkSignInStatus(["ec": "-20970", "em": "private-marker"], operation: stage); fatalError() }
+            for included in [false, true] {
+                for value in [-29004, "-29004"] as [any Sendable] {
+                    do {
+                        try checkSignInStatus(["ec": value, "em": "private-marker"], operation: stage,
+                                              hasSerialHeader: included)
+                        fatalError()
+                    } catch ServerError.underlyingError(let code, let message) {
+                        precondition(code == -29004 && message.contains(hint) && !message.contains("private-marker"))
+                        precondition(message.contains(included ? "header included" : "header absent"))
+                    }
+                }
+            }
+            do { try checkSignInStatus(["ec": "-20970", "em": "private-marker"], operation: stage,
+                                       hasSerialHeader: true); fatalError() }
             catch ServerError.underlyingError(let code, let message) {
                 precondition(code == -20970 && message.contains(hint) && !message.contains("private-marker"))
             }
         }
-        try checkSignInStatus(["ec": -22406], operation: "complete")
+        try checkSignInStatus(["ec": -22406], operation: "complete", hasSerialHeader: true)
+        try checkSignInStatus(["ec": 0], operation: "init", hasSerialHeader: false)
+        print("PASS for 16 environment mismatch diagnostics across all sign-in stages")
         let safe = sanitizeHeadersForLogging(["Security-Code": "123456", "X-Apple-GS-Token": "xyz",
-            "X-Apple-I-MD": "private-marker", "Cookie": "value", "X-Unknown": "other", "Accept": "json"])
-        precondition(safe["Accept"] == "json" && safe.values.filter { $0 == "[redacted]" }.count == 5)
+            "X-Apple-I-MD": "private-marker", "X-Apple-I-SRL-NO": "private-marker", "Cookie": "value", "X-Unknown": "other", "Accept": "json"])
+        precondition(safe["Accept"] == "json" && safe.values.filter { $0 == "[redacted]" }.count == 6)
 
         for status in [200, 201, 204] { try requirePortalSuccess(status) }
         for status in [0, 301, 401, 403, 429, 500, 503] {

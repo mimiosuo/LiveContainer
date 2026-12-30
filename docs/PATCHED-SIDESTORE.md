@@ -198,3 +198,27 @@ provisioning failures from provider outages, close interrupted connections,
 check sessions after a wait, verify certificate storage, and limit a failed
 activation retry to the selected certificate. An automatic inventory refresh
 can only cache public data. Key removal still needs explicit confirmation.
+
+## Build 3.8.27
+
+The previous build included the Anisette serial in the client profile
+inside each GrandSlam request body. It omitted the corresponding HTTP
+header on those requests. [isideload's change for -29004](https://github.com/nab138/isideload/commit/629759e29850991b7af3874f7d3ea26a006b0b4f)
+adds that header and also changes provisioning state. Reports in
+[SideStore #1862](https://github.com/SideStore/SideStore/issues/1862) and
+[#1857](https://github.com/SideStore/SideStore/issues/1857) show mixed outcomes.
+
+The combined app now sends an existing nonempty ASCII alphanumeric serial
+as the matching header for init, complete and apptokens. The default 0
+stays out of the header. The app preserves the configured value, saved
+provisioning data, certificates and account. A -29004 message names the
+operation and reports header presence on the local request. It cannot
+confirm which fields reached Apple or why Apple rejected the request.
+The sign-in operation discards the temporary Anisette response and waits for
+a new user submission. There is no automatic login retry for this error.
+
+The Mac workflow checks 96 offline request variants, 16 diagnostic cases
+and header redaction, then checks the new message in both archives.
+A successful build cannot confirm service acceptance. Keep the existing
+settings during the first device test. If the error repeats, report just
+the stage, header presence and error number. Avoid repeated submissions.

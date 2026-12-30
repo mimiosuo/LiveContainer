@@ -1,0 +1,13 @@
+diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+index 8676738..5a334eb 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
+@@ -138,7 +138,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+                 if self.isCancelled || Task.isCancelled { throw OperationError.cancelled }
+                 try await handler.checkSignInActive(finishing: false)
+                 if let failure = error as? SideSign.ServerError,
+-                   case .underlyingError(let code, _) = failure, code == -20970 {
++                   case .underlyingError(let code, _) = failure, code == -20970 || code == -29004 {
+                     // Invalidate only the transient response. A fresh request
+                     // still requires an explicit submission by the user.
+                     SideSign.AnisetteDataManager.shared.clearCache()

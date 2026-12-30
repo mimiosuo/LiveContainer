@@ -33,7 +33,7 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.26", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.27", "unexpected LiveContainer build")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
@@ -64,6 +64,7 @@ def verify(path, kind):
                        b"The signing archive is incomplete or unreadable.",
                        b"The active certificate needs a signing key.",
                        b"Too many Anisette provisioning steps.",
+                       b"Apple reported an environment mismatch",
                        b"Could not verify the certificate in Keychain."):
             require(marker in binary, f"missing SideStore update {marker.decode()}")
         if kind == "input":
