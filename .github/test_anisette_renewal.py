@@ -73,8 +73,15 @@ struct Integrity {
     }
 }
 
-struct AnisetteRequestHeaders: Equatable { var serial = "test" }
-struct ALTAnisetteData { let routingInfo: String }
+struct AnisetteRequestHeaders: Equatable {
+    var serial = "test"
+    var routingInfo: String?
+}
+struct ALTAnisetteData: Equatable {
+    let routingInfo: String
+    var deviceID = "device", localUserID = "user", serialNumber = "serial"
+    var clientInfo = "client", userAgent = "agent", generation = 0
+}
 final class AnisetteConfigManager {
     static let shared = AnisetteConfigManager()
     var anisetteIdentifier: String? { Keychain.shared.storedIdentifier }
@@ -97,11 +104,14 @@ extension UserDefaults {
     var useOnDeviceAnisette: Bool { SideSign.local }
 }
 enum SideSign {
+    enum Constants { enum Anisette { static let remoteCacheDuration: TimeInterval = 30 } }
     static var local = false
     enum AnisetteMode: Equatable { case remote(server: URL), localODA(libsDir: URL) }
     final class AnisetteDataManager {
         static let shared = AnisetteDataManager(baseDirectory: nil)
         static var calls = 0
+        static var refreshes = 0
+        static var changedDevice = false
         static var invalid = false
         static var changed = false
         static var lastDirectory: URL?
@@ -115,10 +125,17 @@ enum SideSign {
             Self.calls += 1
             precondition(dir != nil && FileManager.default.fileExists(atPath: dir!.path))
             Self.lastDirectory = dir
-            precondition(identifier == savedID && existingAdiBlob == nil && headers.serial == "test")
+            precondition(identifier == savedID && headers.serial == "test")
             switch mode {
             case .localODA: precondition(SideSign.local)
             case .remote(let url): precondition(!SideSign.local && url.absoluteString == endpoint)
+            }
+            if let existingAdiBlob {
+                precondition(existingAdiBlob == Data([4,5,6]) && headers.routingInfo == "123")
+                Self.refreshes += 1
+                var refreshed = ALTAnisetteData(routingInfo: "123", generation: 1)
+                if Self.changedDevice { refreshed.deviceID = "unrelated" }
+                return (refreshed, nil)
             }
             if Self.changed { AnisetteConfigManager.shared.headers.serial = "changed" }
             return (ALTAnisetteData(routingInfo: "123"), Self.invalid ? nil : Data([4,5,6]))
@@ -173,6 +190,17 @@ let savedID = UUID()
         do { try await staged.commit(); fatalError() } catch Trial.Failure.changed {}
         let local = try await Trial.prepare()
         precondition(Fake.calls == 4 && vault.writes == 0)
+        let current = try await local.resumeAfterCode(local.data)
+        precondition(current == local.data && Fake.refreshes == 0)
+        let later = ProcessInfo.processInfo.systemUptime + 60
+        let fresh = try await local.resumeAfterCode(current, now: later)
+        precondition(fresh.generation == 1 && Fake.refreshes == 1 && vault.writes == 0)
+        Fake.changedDevice = true
+        do { _ = try await local.resumeAfterCode(current, now: later); fatalError() }
+        catch Trial.Failure.changed {}
+        Fake.changedDevice = false
+        precondition(vault.values == original)
+        print("PASS for post-code freshness, pending setup reuse and profile changes")
         vault.values["adiPb"] = Data(Data([9]).base64EncodedString().utf8)
         do { try await local.commit(); fatalError() } catch Trial.Failure.changed {}
         vault.values = original

@@ -33,7 +33,7 @@ def verify(path, kind):
         else:
             require(main["CFBundleIdentifier"] == "com.kdt.livecontainer", "unexpected LiveContainer bundle ID")
             require(main["CFBundleShortVersionString"] == "3.8.15", "unexpected LiveContainer version")
-            require(main["CFBundleVersion"] == "3.8.28", "unexpected LiveContainer build")
+            require(main["CFBundleVersion"] == "3.8.29", "unexpected LiveContainer build")
             ssroot = root + "Frameworks/SideStoreApp.framework/"
             sidestore = plistlib.loads(ipa.read(ssroot + "Info.plist"))
             executable(sidestore, ssroot)
@@ -65,6 +65,8 @@ def verify(path, kind):
                        b"The active certificate needs a signing key.",
                        b"Too many Anisette provisioning steps.",
                        b"Apple reported an environment mismatch",
+                       b"restarting sign-in after verification",
+                       b"Could not refresh Anisette after verification.",
                        b"Anisette renewal failed before sign-in.",
                        b"On-device Anisette package integrity check failed.",
                        b"Could not verify the certificate in Keychain."):
