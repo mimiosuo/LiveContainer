@@ -57,24 +57,10 @@ jobs:
         run: |
           set -euo pipefail
           sidesign=Dependencies/PatchedSideStore/Dependencies/SideSign
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-client-identity.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-server-errors.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-refresh-certificates.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-startup-health.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-catalog.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-verification.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-signin.patch"
-          git -C Dependencies/PatchedSideStore/Dependencies/CodeSignKit apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/codesignkit-checked-lengths.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-client-cache.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-archive-guards.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-provision-recovery.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-certificate-recovery.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-signin-environment.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-signin-environment.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-oda-integrity.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-anisette-renewal.patch"
-          git -C "$sidesign" apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidesign-session-outage.patch"
-          git -C Dependencies/PatchedSideStore apply --index --whitespace=error "$GITHUB_WORKSPACE/.github/sidestore-verification-session.patch"
+          python3 -B tools/recovery/test_recovery.py
+          python3 -B .github/sidepatch.py prepare
+          python3 -B .github/check_regressions.py
+          python3 .github/test_diagnostics.py
           python3 .github/test_session_outage.py
           python3 .github/test_anisette_renewal.py
           python3 .github/test_provision_recovery.py
@@ -109,6 +95,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          /usr/libexec/PlistBuddy -c "Add :LCSourceCommit string $GITHUB_SHA" LiveContainer/Info.plist
           xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release | xcbeautify --renderer github-actions
 
       - name: Package using upstream integration

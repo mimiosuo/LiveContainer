@@ -1,0 +1,186 @@
+diff --git a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
+index 67da95d..d9b1d5c 100644
+--- a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
++++ b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckView.swift
+@@ -12,6 +12,39 @@ import Minimuxer
+ struct HealthCheckView: View {
+     @StateObject private var viewModel = HealthCheckViewModel()
+     
++    private var refreshPanel: some View {
++        let local = viewModel.diagnostics
++        let remote = viewModel.reflectorCheck
++        return Section(header: Text("Refresh diagnostics"), footer: Text("Checks saved settings and the device connection. Apple acceptance, certificate revocation and remote Anisette availability require a live request.")) {
++            DependencyRow(title: "Apple sign-in", subtitle: local.account == .ready
++                          ? "Sign-in saved on this device" : "No saved sign-in available",
++                          isSatisfied: local.account.passed)
++            DependencyRow(title: "Device registration", subtitle: local.registration == .ready
++                          ? "Registered locally" : "Check Action Required under Account",
++                          isSatisfied: local.registration.passed)
++            DependencyRow(title: local.onDevice ? "Anisette · On device" : "Anisette · Remote",
++                          subtitle: local.anisette == .ready ? "Saved setup is present" : "Check the selected provider and saved setup",
++                          isSatisfied: local.anisette.passed)
++            DependencyRow(title: "Signing certificate", subtitle: local.certificate == .ready
++                          ? "Active key and unexpired certificate" : "Check the active certificate and key in Certificate Management",
++                          isSatisfied: local.certificate.passed)
++            DependencyRow(title: "Device pairing", subtitle: viewModel.pairingSummary,
++                          isSatisfied: viewModel.pairingSatisfied)
++            if remote != .unused {
++                DependencyRow(title: "Reflector path", subtitle: remote == .ready
++                              ? "Device reachable through the remote endpoint" : (remote == .unknown
++                                ? "No reachability result yet" : "Check the VPN and reflector host before changing pairing"),
++                              isSatisfied: remote.passed)
++            }
++            if #available(iOS 16.0, tvOS 16.0, *) {
++                ShareLink(item: viewModel.diagnosticReport) {
++                    Label("Share status only", systemImage: "square.and.arrow.up")
++                }
++                .disabled(viewModel.isChecking || viewModel.minimuxerReadyResult == nil)
++            }
++        }
++    }
++
+     var body: some View {
+         List {
+             // Section 1: Connection Status Header
+@@ -23,12 +56,12 @@ struct HealthCheckView: View {
+                             Image(systemName: "checkmark.circle.fill")
+                                 .font(.system(size: 44))
+                                 .foregroundColor(.green)
+-                            Text("SideStore Ready")
++                            Text("Device connected")
+                                 .font(.title2)
+                                 .fontWeight(.bold)
+                             Text(viewModel.connectionMode == .localVPN
+-                                 ? "All requirements met. Local device pairing & VPN tunnel active."
+-                                 : "All requirements met. Local device pairing & Remote server connection active."
++                                 ? "Device pairing and the VPN tunnel are working."
++                                 : "Device pairing works through the remote endpoint."
+                             )
+                             .font(.subheadline)
+                             .foregroundColor(.secondary)
+@@ -65,6 +98,10 @@ struct HealthCheckView: View {
+                 .padding(.vertical, 8)
+             }
+             
++            if viewModel.minimuxerReadyResult != nil {
++                refreshPanel
++            }
++
+             // Section 2: Core Dependencies
+             Section(header: Text("Core Requirements")) {
+                 DependencyRow(
+diff --git a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
+index 8c22281..b863c81 100644
+--- a/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
++++ b/SideStore/Views/Settings/TechyThings/HealthCheck/HealthCheckViewModel.swift
+@@ -9,9 +9,98 @@
+ import SwiftUI
+ import Minimuxer
+ import Combine
++import SideSign
++
++// Keep the shareable report limited to fixed labels. It never accepts raw
++// Apple responses, error text, addresses, identifiers or keychain contents.
++struct RefreshDiagnostics: Sendable {
++    enum Check: String, Sendable {
++        case ready, attention, unknown, unused
++        var passed: Bool? {
++            switch self {
++            case .ready: return true
++            case .attention: return false
++            case .unknown, .unused: return nil
++            }
++        }
++        init(_ value: Bool?) {
++            switch value {
++            case true?: self = .ready
++            case false?: self = .attention
++            case nil: self = .unknown
++            }
++        }
++        init(expiry: Date?, hasKey: Bool, now: Date) {
++            guard hasKey else { self = .attention; return }
++            guard let expiry, expiry != .distantPast else { self = .unknown; return }
++            self = expiry > now ? .ready : .attention
++        }
++    }
++
++    var account = Check.unknown
++    var registration = Check.unknown
++    var anisette = Check.unknown
++    var onDevice = false
++    var certificate = Check.unknown
++
++    static func reflector(local: Bool, configured: Bool, reached: Bool?) -> Check {
++        if local { return .unused }
++        guard configured else { return .attention }
++        return Check(reached)
++    }
++
++    func report(pairing: Bool?, reflector: Check, device: Bool?) -> String {
++        [
++            "SideStore / local checks",
++            "Saved account = " + account.rawValue,
++            "Registration = " + registration.rawValue,
++            "Anisette (" + (onDevice ? "device" : "remote") + ") = " + anisette.rawValue,
++            "Signing certificate = " + certificate.rawValue,
++            "Pairing = " + Check(pairing).rawValue,
++            "Remote path = " + reflector.rawValue,
++            "Device reachability = " + Check(device).rawValue
++        ].joined(separator: "\n")
++    }
++}
+ 
+ @MainActor
+ final class HealthCheckViewModel: ObservableObject {
++    @Published private(set) var diagnostics = RefreshDiagnostics()
++
++    var reflectorCheck: RefreshDiagnostics.Check {
++        RefreshDiagnostics.reflector(local: connectionMode == .localVPN,
++                                     configured: !remoteServerIp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++                                     reached: pingSatisfied)
++    }
++
++    var diagnosticReport: String {
++        diagnostics.report(pairing: pairingSatisfied, reflector: reflectorCheck, device: pingSatisfied)
++    }
++
++    // Only on entry and explicit recheck, never for every network event.
++    // These are local observations. No password submission or header generation.
++    private func localSnapshot() async -> RefreshDiagnostics {
++        var result = RefreshDiagnostics()
++        result.account = .init(AuthManager.shared.isAuthenticated)
++        result.registration = .init(UserDefaults.standard.isDeviceRegistered)
++        result.onDevice = UserDefaults.standard.useOnDeviceAnisette
++        let config = AnisetteConfigManager.shared
++        let hasID = config.anisetteIdentifier.flatMap { AnisetteRenewal.Snapshot.deviceID($0) } != nil
++        let hasSetup = config.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }?.isEmpty == false
++        if result.onDevice {
++            let available = await OnDeviceAnisetteManager.shared.isReady()
++            result.anisette = .init(available && hasID && hasSetup)
++        } else {
++            let server = URL(string: UserDefaults.standard.menuAnisetteURL)
++            result.anisette = .init(hasID && hasSetup && server?.scheme?.lowercased() == "https"
++                                    && server?.host?.isEmpty == false && server?.user == nil && server?.password == nil)
++        }
++        let certificate = CertificateManager.shared.activeCertificate?.certificate
++        result.certificate = .init(expiry: certificate?.x509.expiryDate,
++                                   hasKey: certificate?.privateKey.isEmpty == false, now: Date())
++        return result
++    }
++
+     @Published var isWifiSatisfied = false
+     @Published var isWiredSatisfied = false
+     @Published var isUsbSatisfied = false
+@@ -134,6 +223,11 @@ final class HealthCheckViewModel: ObservableObject {
+         guard !isChecking, !Task.isCancelled else { return }
+         isChecking = true
+         defer { isChecking = false }
++        if case nil = observed {
++            let local = await localSnapshot()
++            guard !Task.isCancelled else { return }
++            diagnostics = local
++        }
+         let metrics = await fetchMetrics(observed: observed)
+         guard !Task.isCancelled else { return }
+         updateUI(metrics: metrics, status: computeStatuses(metrics))

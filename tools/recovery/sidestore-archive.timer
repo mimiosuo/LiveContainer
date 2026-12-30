@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the SideStore download folder for new builds
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target

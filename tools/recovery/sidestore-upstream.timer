@@ -1,0 +1,10 @@
+[Unit]
+Description=Check four upstream projects every six hours
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+RandomizedDelaySec=3min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,26 @@
+name: SideStore patch checks
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: sidestore-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  preflight:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Check recovery tools and apply the full series
+        run: |
+          set -euo pipefail
+          python3 -B tools/recovery/test_recovery.py
+          python3 -B .github/sidepatch.py prepare --fetch-kit
+          python3 -B .github/check_regressions.py
+          python3 .github/test_diagnostics.py
